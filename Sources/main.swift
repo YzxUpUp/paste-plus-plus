@@ -330,9 +330,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func authorizeAutoPaste() {
         guard autoPasteEnabled, !CGPreflightPostEventAccess() else { return }
-        if !AXIsProcessTrusted(), !CGRequestPostEventAccess(),
-           let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(settings)
+        if !AXIsProcessTrusted() {
+            notice.performClose(nil)
+            pasteTarget = nil
+            window.hide()
+            if !CGRequestPostEventAccess(),
+               let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(settings)
+            }
         }
         stopWatchingAutoPasteAuthorization()
         let deadline = ProcessInfo.processInfo.systemUptime + 300

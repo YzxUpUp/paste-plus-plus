@@ -248,6 +248,12 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
               (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
 
         switch event.keyCode {
+        case 123, 124:
+            let segment = event.keyCode == 123 ? 0 : 1
+            if tabs.selectedSegment != segment {
+                tabs.selectedSegment = segment
+                switchTab()
+            }
         case 125, 126:
             if !results.isEmpty {
                 let offset = event.keyCode == 125 ? 1 : -1
