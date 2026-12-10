@@ -26,6 +26,7 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let message = NSTextField(labelWithString: "")
     private let footer = NSTextField(labelWithString: "")
     private let favoriteButton = NSButton(title: "收藏选中项", target: nil, action: nil)
+    private let deleteButton = NSButton(title: "删除", target: nil, action: nil)
     private let history: History
 
     private var results: [Clip] = []
@@ -82,6 +83,13 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         favoriteButton.bezelStyle = .rounded
         favoriteButton.isEnabled = false
 
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteFavorite)
+        deleteButton.bezelStyle = .rounded
+        deleteButton.contentTintColor = .systemRed
+        deleteButton.setAccessibilityLabel("删除选中收藏")
+        deleteButton.isHidden = true
+
         let column = NSTableColumn(identifier: .init("clip"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
@@ -109,7 +117,7 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         footer.lineBreakMode = .byTruncatingTail
 
         guard let content = panel.contentView else { return }
-        for view in [search, tabs, scroll, message, footer, favoriteButton] {
+        for view in [search, tabs, scroll, message, footer, favoriteButton, deleteButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -130,6 +138,9 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             favoriteButton.trailingAnchor.constraint(equalTo: search.trailingAnchor),
             favoriteButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
             favoriteButton.widthAnchor.constraint(equalToConstant: 106),
+            deleteButton.trailingAnchor.constraint(equalTo: search.trailingAnchor),
+            deleteButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
+            deleteButton.widthAnchor.constraint(equalToConstant: 106),
             message.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             message.centerYAnchor.constraint(equalTo: scroll.centerYAnchor)
         ])
@@ -186,15 +197,16 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             select(resetSelection ? 0 : retained ?? 0)
         }
         message.isHidden = !results.isEmpty
-        var count = "\(results.count) 条收藏"
-        if selectedTab == .recent {
-            count = "\(history.clips.count)/\(history.limit) 条"
+        if selectedTab == .favorites {
+            footer.stringValue = "\(results.count) 条收藏   ·   ↑ ↓ 选择   ·   ⌫ 删除   ·   ↩ 粘贴   ·   Esc 取消"
+        } else {
+            var count = "\(history.clips.count)/\(history.limit) 条"
             if history.remainingCapacity == 0 {
                 count += "，新记录将替换最旧的记录"
             }
+            footer.stringValue = "\(count)   ·   ↑ ↓ 选择   ·   ↩ 粘贴   ·   Esc 取消"
         }
-        footer.stringValue = "\(count)   ·   ↑ ↓ 选择   ·   ↩ 粘贴   ·   Esc 取消"
-        updateFavoriteButton()
+        updateActionButtons()
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -202,7 +214,7 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        updateFavoriteButton()
+        updateActionButtons()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
@@ -232,14 +244,17 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
 
         let text = results[row].text
-        let prefix = text.prefix(180)
+        cell.textField?.stringValue = displayText(for: text)
+        return cell
+    }
+
+    private func displayText(for text: String, limit: Int = 180) -> String {
+        let prefix = text.prefix(limit)
         let preview = prefix.map { character in
             character.isNewline ? "↵ " : character == "\t" ? "⇥ " : String(character)
         }.joined()
-        cell.textField?.stringValue = preview.trimmingCharacters(in: .whitespaces).isEmpty
-            ? "（空白文本）"
-            : preview + (prefix.endIndex == text.endIndex ? "" : "…")
-        return cell
+        if preview.trimmingCharacters(in: .whitespaces).isEmpty { return "（空白文本）" }
+        return preview + (prefix.endIndex == text.endIndex ? "" : "…")
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
@@ -261,6 +276,9 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             }
         case 36, 76:
             choose(row: table.selectedRow)
+        case 51, 117:
+            guard selectedTab == .favorites, !(panel.firstResponder is NSTextView) else { return false }
+            confirmDeleteFavorite(row: table.selectedRow)
         case 53:
             cancel()
         default:
@@ -283,13 +301,15 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         panel.makeFirstResponder(search)
     }
 
-    private func updateFavoriteButton() {
+    private func updateActionButtons() {
         let row = table.selectedRow
         let hasSelection = results.indices.contains(row)
         let alreadySaved = hasSelection && history.isFavorite(results[row])
         favoriteButton.isHidden = selectedTab == .favorites
         favoriteButton.title = alreadySaved ? "已收藏" : "收藏选中项"
         favoriteButton.isEnabled = selectedTab == .recent && hasSelection && !alreadySaved
+        deleteButton.isHidden = selectedTab == .recent
+        deleteButton.isEnabled = selectedTab == .favorites && hasSelection
     }
 
     @objc private func saveFavorite() {
@@ -297,10 +317,42 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard selectedTab == .recent, results.indices.contains(row) else { return }
         do {
             try history.addFavorite(results[row])
-            updateFavoriteButton()
+            updateActionButtons()
         } catch {
             footer.stringValue = "收藏保存失败，请重试。"
         }
+    }
+
+    @objc private func deleteFavorite() {
+        confirmDeleteFavorite(row: table.selectedRow)
+    }
+
+    private func confirmDeleteFavorite(row: Int) {
+        guard selectedTab == .favorites, results.indices.contains(row) else { return }
+        let clip = results[row]
+        NSApp.activate()
+        panel.makeKeyAndOrderFront(nil)
+
+        let alert = NSAlert()
+        alert.messageText = "删除这条收藏？"
+        alert.informativeText = "将从收藏中删除「\(displayText(for: clip.text, limit: 60))」。历史记录不受影响。"
+        let delete = alert.addButton(withTitle: "删除")
+        delete.keyEquivalent = "\r"
+        delete.hasDestructiveAction = true
+        let cancel = alert.addButton(withTitle: "取消")
+        cancel.keyEquivalent = "\u{1B}"
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            panel.makeFirstResponder(search)
+            return
+        }
+        do {
+            try history.removeFavorite(clip)
+        } catch {
+            footer.stringValue = "删除收藏失败，请重试。"
+            return
+        }
+        refresh()
+        panel.makeFirstResponder(search)
     }
 
     @objc private func doubleClick() {

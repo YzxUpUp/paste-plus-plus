@@ -93,6 +93,14 @@ final class History {
         favorites = updated
     }
 
+    func removeFavorite(_ clip: Clip) throws {
+        if !favoritesLoaded { try loadFavorites() }
+        let updated = favorites.filter { !$0.text.utf8.elementsEqual(clip.text.utf8) }
+        guard updated.count != favorites.count else { return }
+        try save(updated, to: favoritesFile)
+        favorites = updated
+    }
+
     func search(_ query: String, in tab: Tab = .recent) -> [Clip] {
         let entries = tab == .recent ? clips : favorites
         guard !query.isEmpty else { return entries }

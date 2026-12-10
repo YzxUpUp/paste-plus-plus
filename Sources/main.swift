@@ -3,7 +3,7 @@ import ApplicationServices
 import Carbon
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate {
     private enum Appearance: String, CaseIterable {
         case system
         case light
@@ -41,6 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var displayedHistoryCount: Int?
     private lazy var settingsMenu = makeSettingsMenu()
     private lazy var window = HistoryWindow(history: history, settingsMenu: settingsMenu)
+    private var limitAlert: NSAlert?
+    private var limitInput: NSTextField?
     private var lastExternalApp: NSRunningApplication?
     private var pasteTarget: NSRunningApplication?
     private var timer: Timer?
@@ -225,41 +227,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rangeDescription = "\(range.lowerBound) 到 \(range.upperBound)"
         let alert = NSAlert()
         alert.messageText = "历史记录上限"
-        alert.informativeText = "设置要保留的历史条数，范围为 \(rangeDescription)。"
+        alert.informativeText = "当前 \(history.clips.count) 条历史。设置要保留的历史条数，范围为 \(rangeDescription)。"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消").keyEquivalent = "\u{1B}"
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
         input.stringValue = String(history.limit)
         input.setAccessibilityLabel("历史记录上限")
+        input.delegate = self
         alert.accessoryView = input
 
-        while true {
-            alert.layout()
-            alert.window.initialFirstResponder = input
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let limit = Int(text), range.contains(limit) else {
-                alert.informativeText = "请输入 \(rangeDescription) 之间的整数。"
-                continue
-            }
-            guard limit != history.limit else { return }
-            if history.clips.count > limit {
-                let confirm = NSAlert()
-                confirm.messageText = "降低历史记录上限？"
-                confirm.informativeText = "将保留最近 \(limit) 条历史，超出的旧记录会被删除。收藏会保留。"
-                confirm.addButton(withTitle: "取消").keyEquivalent = "\u{1B}"
-                confirm.addButton(withTitle: "降低上限").hasDestructiveAction = true
-                guard confirm.runModal() == .alertSecondButtonReturn else { continue }
-            }
-            do {
-                try history.setLimit(limit)
-                updateStatusIcon()
-                window.refresh()
-            } catch {
-                showNotice("保存历史记录上限失败。请重试。")
-            }
-            return
+        alert.layout()
+        limitAlert = alert
+        limitInput = input
+        updateLimitInputValidity()
+
+        alert.window.initialFirstResponder = input
+        let response = alert.runModal()
+        limitAlert = nil
+        limitInput = nil
+
+        guard response == .alertFirstButtonReturn else { return }
+        let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let limit = Int(text), range.contains(limit), limit != history.limit else { return }
+        let removedCount = history.clips.count - limit
+        if removedCount > 0 {
+            let confirm = NSAlert()
+            confirm.messageText = "删除 \(removedCount) 条旧记录并降低上限？"
+            confirm.informativeText = "当前有 \(history.clips.count) 条历史记录。上限改为 \(limit) 后，将从最旧的记录开始删除 \(removedCount) 条，只保留最近 \(limit) 条。收藏不受影响。"
+            let delete = confirm.addButton(withTitle: "删除并修改上限")
+            delete.keyEquivalent = "\r"
+            delete.hasDestructiveAction = true
+            let cancel = confirm.addButton(withTitle: "取消")
+            cancel.keyEquivalent = "\u{1B}"
+            guard confirm.runModal() == .alertFirstButtonReturn else { return }
         }
+        do {
+            try history.setLimit(limit)
+            updateStatusIcon()
+            window.refresh()
+        } catch {
+            showNotice("保存历史记录上限失败。请重试。")
+        }
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField, field === limitInput else { return }
+        updateLimitInputValidity()
+        limitAlert?.layout()
+    }
+
+    private func updateLimitInputValidity() {
+        guard let alert = limitAlert, let input = limitInput else { return }
+        let range = History.allowedLimits
+        let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let valid = Int(text).map(range.contains) ?? false
+        alert.buttons.first?.isEnabled = valid
+        input.textColor = valid ? .labelColor : .systemRed
+        alert.informativeText = valid
+            ? "当前 \(history.clips.count) 条历史。设置要保留的历史条数，范围为 \(range.lowerBound) 到 \(range.upperBound)。"
+            : "请输入 \(range.lowerBound) 到 \(range.upperBound) 之间的整数（当前 \(history.clips.count) 条历史）。"
     }
 
     private func registerShortcut(_ candidate: Shortcut) -> OSStatus {
