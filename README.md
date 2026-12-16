@@ -21,9 +21,17 @@ Paste++ 是一个 macOS 菜单栏工具，用来搜索、收藏和粘贴复制�
 open 'Paste++.app'
 ```
 
-脚本会为当前电脑的架构构建应用。启动后，从 macOS 菜单栏打开 Paste++。
+脚本会为当前电脑的架构构建应用；若当前项目目录下的 `Paste++.app` 正在运行，脚本会在构建完成后自动退出旧进程并重启新版（如需跳过自动重启，可设置 `PASTEPLUSPLUS_NO_RESTART=1`）。首次启动后，从 macOS 菜单栏打开 Paste++。
 
-有 Developer ID Application 签名证书时，可运行 `PASTEPLUSPLUS_SIGN_IDENTITY='Developer ID Application: …' ./build.sh`。连续版本使用同一开发团队的签名和相同的应用标识，macOS 可以沿用辅助功能授权。从临时签名切换到证书签名时，需要为新签名授权一次。
+#### 避免每次更新重复授权辅助功能
+
+默认构建使用临时签名（ad-hoc），每次重新编译后应用的签名哈希都会变化，macOS 辅助功能权限会失效。可以在本机创建一张自签名代码签名证书，让后续更新自动沿用授权（首次从临时签名切换到证书签名时，仍需在辅助功能中移除旧条目并重新授权一次）：
+
+1. 打开系统自带的「钥匙串访问」（Keychain Access），在顶部菜单选择「钥匙串访问 → 证书助理 → 创建证书…」。
+2. 名称填写 `Paste++ Local`，身份类型选择「自签名根证书」，证书类型选择「代码签名」，点击创建并完成。
+3. 在「钥匙串访问 → 登录 → 证书」中双击 `Paste++ Local`，展开「信任」，将「代码签名」设为「始终信任」并关闭保存（可用 `security find-identity -v -p codesigning` 确认已出现 `Paste++ Local`）。
+4. 之后直接运行 `./build.sh` 即可：脚本会自动检测并使用 `Paste++ Local` 签名；如果使用其他证书名，也可通过 `PASTEPLUSPLUS_SIGN_IDENTITY='你的证书名' ./build.sh` 指定。
+5. 如果你是从 GitHub Releases 下载预构建 ZIP 更新，也可以在替换 `/Applications/Paste++.app` 后运行 `codesign --force --sign "Paste++ Local" /Applications/Paste++.app` 用同一张本机证书重签名，从而沿用授权。
 
 ### 使用方法
 
@@ -60,9 +68,17 @@ You need macOS 14 or later and Xcode Command Line Tools with Swift 6. Run these 
 open 'Paste++.app'
 ```
 
-The script builds the app for your Mac's architecture. Once it launches, look for Paste++ in the menu bar.
+The script builds the app for your Mac's architecture. If `Paste++.app` from this directory is already running, the script quits it cleanly and relaunches the new build automatically (set `PASTEPLUSPLUS_NO_RESTART=1` to skip auto-restart). Once it launches, look for Paste++ in the menu bar.
 
-If you have a Developer ID Application signing identity, build with `PASTEPLUSPLUS_SIGN_IDENTITY='Developer ID Application: …' ./build.sh`. macOS can retain Accessibility permission across builds signed by the same development team with the same bundle identifier. Switching from ad-hoc signing requires a fresh grant.
+#### Retain Accessibility permission across updates
+
+By default, `./build.sh` uses ad-hoc signing (`-`), whose binary hash changes on every rebuild and invalidates macOS Accessibility permission. You can create a local self-signed code signing certificate so subsequent updates retain the permission automatically (switching from ad-hoc signing to the certificate requires removing the old Accessibility entry and granting permission once):
+
+1. Open **Keychain Access**, then choose **Keychain Access → Certificate Assistant → Create a Certificate…** from the menu bar.
+2. Enter `Paste++ Local` as the Name, choose **Self Signed Root** for Identity Type, and **Code Signing** for Certificate Type, then click **Create** and **Done**.
+3. In **Keychain Access → login → Certificates**, double-click `Paste++ Local`, expand **Trust**, set **Code Signing** to **Always Trust**, and close the window to save (verify with `security find-identity -v -p codesigning`).
+4. Run `./build.sh` as usual: it automatically detects and signs with `Paste++ Local`. To use another certificate name, pass `PASTEPLUSPLUS_SIGN_IDENTITY='Your Cert Name' ./build.sh`.
+5. If you update from the prebuilt GitHub Releases ZIP instead of building from source, you can also re-sign `/Applications/Paste++.app` with the same local certificate after replacing it: `codesign --force --sign "Paste++ Local" /Applications/Paste++.app`.
 
 ### Use Paste++
 
