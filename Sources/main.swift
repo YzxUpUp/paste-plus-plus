@@ -2,6 +2,12 @@ import AppKit
 import ApplicationServices
 import Carbon
 
+extension NSApplication {
+    func activateForcingFocus() {
+        activate(ignoringOtherApps: true)
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate {
     private enum Appearance: String, CaseIterable {
@@ -59,6 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
 
         window.onChoose = { [weak self] clip in self?.paste(clip) }
         window.onCancel = { [weak self] in self?.returnToOriginalApp() }
+        history.onSaveError = { [weak self] _ in
+            guard let self, !self.notice.isShown else { return }
+            self.showNotice("历史记录写入失败。当前记录暂存在内存中。")
+        }
         do {
             try history.load()
         } catch {
@@ -87,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         timer?.invalidate()
         autoPasteAuthorizationTimer?.invalidate()
         hotKey.unregister()
+        history.flush()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -207,20 +218,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
 
     private func pollClipboard() {
         guard let text = clipboard.readChange() else { return }
-        do {
-            try history.record(text)
-        } catch {
-            if !notice.isShown {
-                showNotice("历史记录写入失败。当前记录暂存在内存中。")
-            }
-        }
+        history.record(text)
         updateStatusIcon()
         if window.isVisible { window.refresh() }
     }
 
     @objc private func configureHistoryLimit() {
         let previousApp = frontmostExternalApp ?? pasteTarget ?? lastExternalApp
-        NSApp.activate()
+        NSApp.activateForcingFocus()
         defer { restoreFocus(afterSettings: previousApp) }
 
         let range = History.allowedLimits
@@ -294,7 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
 
     @objc private func configureShortcut() {
         let previousApp = frontmostExternalApp ?? pasteTarget ?? lastExternalApp
-        NSApp.activate()
+        NSApp.activateForcingFocus()
         defer { restoreFocus(afterSettings: previousApp) }
 
         ShortcutSettings.present(current: shortcut) { candidate in
@@ -321,7 +326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         let previousApp = frontmostExternalApp ?? pasteTarget ?? lastExternalApp
         window.hide()
         pasteTarget = previousApp
-        NSApp.activate()
+        NSApp.activateForcingFocus()
 
         let alert = NSAlert()
         alert.messageText = "清空剪贴板历史？"
@@ -420,7 +425,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         if let target, !target.isTerminated,
            NSWorkspace.shared.frontmostApplication?.processIdentifier != target.processIdentifier {
             NSApp.yieldActivation(to: target)
-            target.activate(from: NSRunningApplication.current)
+            if !target.activate(from: NSRunningApplication.current) {
+                target.activate()
+            }
         }
         window.hide()
         return target

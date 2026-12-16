@@ -28,8 +28,8 @@ open 'Paste++.app'
 ### 使用方法
 
 1. 复制文本后，按 **⌘⇧V** 打开查询窗口，也可以从菜单栏选择「打开历史记录」。
-2. 「历史」默认保留最近 100 次文本复制。历史页左下角显示当前条数和上限，满额时提示新记录会替换最旧的记录。输入关键词搜索，按 **↑ / ↓** 选择，再按回车或双击粘贴。按 **Esc** 关闭窗口。
-3. 在「历史」中选中一条记录，点击「收藏选中项」。点击「收藏」标签即可搜索和粘贴收藏。收藏条数不限，清空历史或新记录覆盖旧历史时，收藏仍会保留。选中收藏后，点击右下角「删除」或按 **⌫** 可删除；删除前会再次确认，历史记录不受影响。
+2. 「历史」默认保留最近 100 次不重复的文本复制（重复复制同一内容会自动置顶）。历史页左下角显示当前条数和上限，满额时提示新记录会替换最旧的记录。输入关键词搜索，按 **↑ / ↓** 选择，再按回车或双击粘贴。按 **Tab**、**⌘1 / ⌘2** 或在搜索框为空时按 **← / →** 切换标签，按 **Esc** 关闭窗口。
+3. 在「历史」中选中一条记录，点击「收藏选中项」。切换到「收藏」标签即可搜索和粘贴收藏。收藏条数不限，清空历史或新记录覆盖旧历史时，收藏仍会保留。选中收藏后，点击右下角「删除」、搜索框为空时按 **⌫**，或在搜索时按 **⌘⌫** 可删除；删除前会再次确认，历史记录不受影响。
 
 点击查询窗口右上角的齿轮，或在菜单栏选择「设置…」，可以自定义快捷键、切换外观、调整历史记录上限或清空历史。外观默认跟随系统，历史记录上限可设置为 100 到 9999 条。若把上限调到当前条数以下，会先提示将从最旧的记录开始删除到新上限，二次确认后才生效。
 
@@ -67,8 +67,8 @@ If you have a Developer ID Application signing identity, build with `PASTEPLUSPL
 ### Use Paste++
 
 1. After copying text, press **⌘⇧V** to open the search window. You can also select **Open History** (「打开历史记录」) from the menu bar.
-2. The **History** tab (「历史」) keeps the last 100 text copies by default. The bottom left shows the current count and limit. When history is full, new entries replace the oldest ones. Enter a search term, use **↑ / ↓** to select an entry, then press **Return** or double-click to paste. Press **Esc** to close the window.
-3. To save an entry, select it in History and click **Save Selected Item** (「收藏选中项」). The **Favorites** tab (「收藏」) lets you search and paste saved entries. Favorites have no count limit and stay saved when you clear history or older entries roll off. Select a favorite and click **Delete** (「删除」) at the bottom-right or press **⌫** to remove it; a confirmation is required and history is left untouched.
+2. The **History** tab (「历史」) keeps the last 100 unique text copies by default (re-copying an existing item moves it to the top). The bottom left shows the current count and limit. When history is full, new entries replace the oldest ones. Enter a search term, use **↑ / ↓** to select an entry, then press **Return** or double-click to paste. Press **Tab**, **⌘1 / ⌘2**, or **← / →** (when the search box is empty) to switch tabs, and press **Esc** to close the window.
+3. To save an entry, select it in History and click **Save Selected Item** (「收藏选中项」). Switch to the **Favorites** tab (「收藏」) to search and paste saved entries. Favorites have no count limit and stay saved when you clear history or older entries roll off. Select a favorite and click **Delete** (「删除」) at the bottom-right, press **⌫** when the search box is empty, or press **⌘⌫** while searching to remove it; a confirmation is required and history is left untouched.
 
 Click the gear in the upper-right corner of the search window, or choose **Settings** (「设置…」) from the menu bar, to customize the shortcut, change the appearance, set the history limit, or clear history. Appearance follows the system by default. You can set the history limit to any whole number from 100 to 9,999. If you set the limit below the current entry count, Paste++ warns that the oldest entries will be removed down to the new limit and applies the change only after a second confirmation.
 

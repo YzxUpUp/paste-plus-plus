@@ -4,6 +4,9 @@ import AppKit
 final class HistoryPanel: NSPanel {
     var handleKey: ((NSEvent) -> Bool)?
 
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, handleKey?(event) == true { return }
         super.sendEvent(event)
@@ -11,7 +14,7 @@ final class HistoryPanel: NSPanel {
 }
 
 @MainActor
-final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     private let panel = HistoryPanel(
         contentRect: NSRect(x: 0, y: 0, width: 540, height: 450),
         styleMask: [.titled, .closable, .fullSizeContentView],
@@ -30,6 +33,7 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private let history: History
 
     private var results: [Clip] = []
+    private var pendingSearchFocus = false
     private var selectedTab: History.Tab { tabs.selectedSegment == 0 ? .recent : .favorites }
     var onChoose: ((Clip) -> Void)?
     var onCancel: (() -> Void)?
@@ -46,6 +50,7 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         panel.hidesOnDeactivate = false
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.delegate = self
         panel.standardWindowButton(.closeButton)?.target = self
         panel.standardWindowButton(.closeButton)?.action = #selector(cancel)
         panel.handleKey = { [weak self] in self?.handleKey($0) ?? false }
@@ -160,13 +165,40 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     func focus() {
-        NSApp.activate()
+        pendingSearchFocus = true
+        NSApp.activateForcingFocus()
         panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(search)
+        panel.orderFrontRegardless()
+        focusSearchField()
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panel.isVisible, NSApp.modalWindow == nil else { return }
+            if !NSApp.isActive {
+                NSApp.activateForcingFocus()
+            }
+            if !self.panel.isKeyWindow {
+                self.panel.makeKeyAndOrderFront(nil)
+            }
+            if self.pendingSearchFocus || !(self.panel.firstResponder is NSTextView) {
+                self.focusSearchField()
+            }
+        }
     }
 
     func hide() {
+        pendingSearchFocus = false
         panel.orderOut(nil)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard pendingSearchFocus else { return }
+        focusSearchField()
+    }
+
+    private func focusSearchField() {
+        if panel.makeFirstResponder(search) {
+            pendingSearchFocus = false
+        }
     }
 
     @objc func showSettings() {
@@ -198,7 +230,8 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
         message.isHidden = !results.isEmpty
         if selectedTab == .favorites {
-            footer.stringValue = "\(results.count) 条收藏   ·   ↑ ↓ 选择   ·   ⌫ 删除   ·   ↩ 粘贴   ·   Esc 取消"
+            let deleteHint = search.stringValue.isEmpty ? "⌫ 删除" : "⌘⌫ 删除"
+            footer.stringValue = "\(results.count) 条收藏   ·   ↑ ↓ 选择   ·   \(deleteHint)   ·   ↩ 粘贴   ·   Esc 取消"
         } else {
             var count = "\(history.clips.count)/\(history.limit) 条"
             if history.remainingCapacity == 0 {
@@ -258,17 +291,34 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
+        guard (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        guard modifiers.isEmpty,
-              (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+
+        if modifiers == .command {
+            switch event.keyCode {
+            case 18:
+                selectTab(0)
+                return true
+            case 19:
+                selectTab(1)
+                return true
+            case 51, 117:
+                guard selectedTab == .favorites else { return false }
+                confirmDeleteFavorite(row: table.selectedRow)
+                return true
+            default:
+                return false
+            }
+        }
+
+        guard modifiers.isEmpty else { return false }
 
         switch event.keyCode {
+        case 48:
+            selectTab(tabs.selectedSegment == 0 ? 1 : 0)
         case 123, 124:
-            let segment = event.keyCode == 123 ? 0 : 1
-            if tabs.selectedSegment != segment {
-                tabs.selectedSegment = segment
-                switchTab()
-            }
+            guard search.stringValue.isEmpty || !(panel.firstResponder is NSTextView) else { return false }
+            selectTab(event.keyCode == 123 ? 0 : 1)
         case 125, 126:
             if !results.isEmpty {
                 let offset = event.keyCode == 125 ? 1 : -1
@@ -277,7 +327,8 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         case 36, 76:
             choose(row: table.selectedRow)
         case 51, 117:
-            guard selectedTab == .favorites, !(panel.firstResponder is NSTextView) else { return false }
+            guard selectedTab == .favorites,
+                  search.stringValue.isEmpty || !(panel.firstResponder is NSTextView) else { return false }
             confirmDeleteFavorite(row: table.selectedRow)
         case 53:
             cancel()
@@ -285,6 +336,13 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             return false
         }
         return true
+    }
+
+    private func selectTab(_ segment: Int) {
+        if tabs.selectedSegment != segment {
+            tabs.selectedSegment = segment
+            switchTab()
+        }
     }
 
     private func select(_ row: Int) {
@@ -330,7 +388,7 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private func confirmDeleteFavorite(row: Int) {
         guard selectedTab == .favorites, results.indices.contains(row) else { return }
         let clip = results[row]
-        NSApp.activate()
+        NSApp.activateForcingFocus()
         panel.makeKeyAndOrderFront(nil)
 
         let alert = NSAlert()
