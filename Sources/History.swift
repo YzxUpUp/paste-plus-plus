@@ -16,7 +16,14 @@ final class History {
         case outOfRange
     }
 
+    enum RecordOutcome: Equatable {
+        case recorded
+        case ignoredEmpty
+        case ignoredTooLarge
+    }
+
     static let allowedLimits = 100...9_999
+    static let maxClipUTF8Bytes = 1_048_576
     private static let limitKey = "historyLimit"
     private let file: URL
     private let favoritesFile: URL
@@ -87,14 +94,17 @@ final class History {
         }
     }
 
-    func record(_ text: String, at date: Date = Date()) {
-        guard !text.isEmpty else { return }
+    @discardableResult
+    func record(_ text: String, at date: Date = Date()) -> RecordOutcome {
+        guard !text.isEmpty else { return .ignoredEmpty }
+        guard text.utf8.count <= Self.maxClipUTF8Bytes else { return .ignoredTooLarge }
         clips.removeAll { Self.sameText($0.text, text) }
         clips.insert(Clip(text: text, copiedAt: date), at: 0)
         if clips.count > limit {
             clips.removeLast(clips.count - limit)
         }
         scheduleHistorySave()
+        return .recorded
     }
 
     func clear() throws {
@@ -142,10 +152,17 @@ final class History {
         favorites = updated
     }
 
+    static func searchTokens(for query: String) -> [String] {
+        query.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
     func search(_ query: String, in tab: Tab = .recent) -> [Clip] {
         let entries = tab == .recent ? clips : favorites
-        guard !query.isEmpty else { return entries }
-        return entries.filter { $0.text.range(of: query, options: .caseInsensitive) != nil }
+        let tokens = Self.searchTokens(for: query)
+        guard !tokens.isEmpty else { return entries }
+        return entries.filter { clip in
+            tokens.allSatisfy { clip.text.range(of: $0, options: .caseInsensitive) != nil }
+        }
     }
 
     private func scheduleHistorySave() {

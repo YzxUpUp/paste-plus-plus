@@ -1,5 +1,6 @@
 .DS_Store
 /Paste++.app/
+/dist/
 /.paste-build.*/
 /history.json
 /favorites.json

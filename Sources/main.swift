@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import ServiceManagement
 
 extension NSApplication {
     func activateForcingFocus() {
@@ -40,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
     private let hotKey = HotKey()
     private var shortcut = Shortcut.load()
     private var autoPasteEnabled = UserDefaults.standard.object(forKey: "autoPasteEnabled") as? Bool ?? true
+    private var hideOnDeactivate = UserDefaults.standard.bool(forKey: "hideOnDeactivate")
     private var appearance = Appearance(
         rawValue: UserDefaults.standard.string(forKey: Appearance.preferenceKey) ?? ""
     ) ?? .system
@@ -63,8 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         lastExternalApp = frontmostExternalApp
         configureStatusItem()
 
+        window.hideOnDeactivate = hideOnDeactivate
         window.onChoose = { [weak self] clip in self?.paste(clip) }
         window.onCancel = { [weak self] in self?.returnToOriginalApp() }
+        window.onDismiss = { [weak self] in self?.pasteTarget = nil }
         history.onSaveError = { [weak self] _ in
             guard let self, !self.notice.isShown else { return }
             self.showNotice("历史记录写入失败。当前记录暂存在内存中。")
@@ -116,6 +120,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         if let authorization = menu.items.first(where: { $0.tag == 4 }) {
             authorization.isHidden = !autoPasteEnabled || CGPreflightPostEventAccess()
         }
+        if let launchAtLogin = menu.items.first(where: { $0.tag == 5 }) {
+            launchAtLogin.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        }
+        if let autoHide = menu.items.first(where: { $0.tag == 6 }) {
+            autoHide.state = hideOnDeactivate ? .on : .off
+        }
     }
 
     private func configureStatusItem() {
@@ -156,6 +166,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         let authorization = menuItem("授权自动粘贴…", #selector(authorizeAutoPaste))
         authorization.tag = 4
         menu.addItem(authorization)
+        menu.addItem(.separator())
+        let launchAtLogin = menuItem("开机自动启动", #selector(toggleLaunchAtLogin))
+        launchAtLogin.tag = 5
+        menu.addItem(launchAtLogin)
+        let autoHide = menuItem("点击外部自动收起", #selector(toggleHideOnDeactivate))
+        autoHide.tag = 6
+        menu.addItem(autoHide)
         menu.addItem(.separator())
         menu.addItem(menuItem("清空历史记录…", #selector(clearHistory)))
         return menu
@@ -218,9 +235,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
 
     private func pollClipboard() {
         guard let text = clipboard.readChange() else { return }
-        history.record(text)
-        updateStatusIcon()
-        if window.isVisible { window.refresh() }
+        switch history.record(text) {
+        case .recorded:
+            updateStatusIcon()
+            if window.isVisible { window.refresh() }
+        case .ignoredTooLarge:
+            if !notice.isShown {
+                showNotice("剪贴板文本超过 1 MB，已跳过保存。")
+            }
+        case .ignoredEmpty:
+            break
+        }
     }
 
     @objc private func configureHistoryLimit() {
@@ -357,6 +382,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         } else {
             stopWatchingAutoPasteAuthorization()
         }
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+            } else {
+                try service.register()
+                if service.status == .requiresApproval {
+                    showNotice("请在「系统设置 → 通用 → 登录项」中允许 Paste++ 开机启动。")
+                }
+            }
+        } catch {
+            showNotice("更新开机自动启动失败，请确认 Paste++ 位置后重试。")
+        }
+    }
+
+    @objc private func toggleHideOnDeactivate() {
+        hideOnDeactivate.toggle()
+        UserDefaults.standard.set(hideOnDeactivate, forKey: "hideOnDeactivate")
+        window.hideOnDeactivate = hideOnDeactivate
     }
 
     @objc private func authorizeAutoPaste() {
