@@ -14,16 +14,85 @@ final class HistoryPanel: NSPanel {
 }
 
 @MainActor
-final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+private final class ClipCellView: NSTableCellView {
+    static let reuseIdentifier = NSUserInterfaceItemIdentifier("clipCell")
+    static let titleFont = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+    static let highlightFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+    static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+
+    let iconView = NSImageView()
+    let titleLabel = NSTextField(labelWithString: "")
+    let timeLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        identifier = Self.reuseIdentifier
+
+        iconView.symbolConfiguration = .init(pointSize: 11.5, weight: .medium)
+        iconView.imageScaling = .scaleProportionallyDown
+
+        titleLabel.font = Self.titleFont
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        timeLabel.font = Self.timeFont
+        timeLabel.textColor = .tertiaryLabelColor
+        timeLabel.alignment = .right
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        textField = titleLabel
+
+        for view in [iconView, titleLabel, timeLabel] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+        }
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 15),
+            iconView.heightAnchor.constraint(equalToConstant: 15),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            titleLabel.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -10),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            timeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            timeLabel.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+}
+
+@MainActor
+final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
+                           NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+    private enum ToolbarItemID {
+        static let tabs = NSToolbarItem.Identifier("pasteplusplus.tabs")
+        static let settings = NSToolbarItem.Identifier("pasteplusplus.settings")
+    }
+
     private static let previewCharacterLimit = 4_000
     private static let searchDebounceThreshold = 200
     private static let searchDebounceInterval: TimeInterval = 0.06
-    private static let cellFont = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private static let previewFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    private static let previewHighlightFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
 
     private static let sameYearFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+
+    private static let shortDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd"
         return formatter
     }()
 
@@ -33,23 +102,45 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         return formatter
     }()
 
+    private static func dynamicColor(_ base: NSColor, alpha: CGFloat) -> NSColor {
+        NSColor(name: nil) { _ in base.withAlphaComponent(alpha) }
+    }
+
     private let panel = HistoryPanel(
-        contentRect: NSRect(x: 0, y: 0, width: 580, height: 540),
+        contentRect: NSRect(x: 0, y: 0, width: 600, height: 560),
         styleMask: [.titled, .closable, .fullSizeContentView],
         backing: .buffered, defer: false
     )
-    private let settingsButton = NSButton(frame: NSRect(x: 0, y: 0, width: 32, height: 26))
+    private let uiContainer = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 560))
+    private var glassHostView: NSView?
+    private var searchTopConstraint: NSLayoutConstraint?
+
+    private let settingsButton = NSButton(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
     private let settingsMenu: NSMenu
-    private let search = NSTextField()
     private let tabs = NSSegmentedControl(labels: ["历史", "收藏"], trackingMode: .selectOne,
                                           target: nil, action: nil)
+
+    private let searchCapsule = NSBox()
+    private let searchIcon = NSImageView()
+    private let search = NSTextField()
+    private let searchCountBadge = NSTextField(labelWithString: "")
+    private let clearSearchButton = NSButton()
+
+    private let listBox = NSBox()
+    private let scroll = NSScrollView()
     private let table = NSTableView()
+    private let emptyStack = NSStackView()
+    private let emptyIcon = NSImageView()
     private let message = NSTextField(labelWithString: "")
+
     private let previewBox = NSBox()
     private let previewMeta = NSTextField(labelWithString: "")
+    private let previewHint = NSTextField(labelWithString: "")
+    private let previewDivider = NSBox()
     private let previewTextView = NSTextView()
+
     private let footer = NSTextField(labelWithString: "")
-    private let favoriteButton = NSButton(title: "收藏选中项", target: nil, action: nil)
+    private let favoriteButton = NSButton(title: "收藏", target: nil, action: nil)
     private let deleteButton = NSButton(title: "删除", target: nil, action: nil)
     private let history: History
 
@@ -58,6 +149,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private var searchDebounceWork: DispatchWorkItem?
     private var pendingSearchFocus = false
     private var isShowingSettingsMenu = false
+    private var liquidGlassEnabled = true
     private var selectedTab: History.Tab { tabs.selectedSegment == 0 ? .recent : .favorites }
     private var isEditingSearch: Bool {
         guard let editor = search.currentEditor() else { return false }
@@ -75,90 +167,202 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         self.settingsMenu = settingsMenu
         super.init()
 
+        configurePanel()
+        configureToolbar()
+        configureSearchCapsule()
+        configureListCard()
+        configurePreviewCard()
+        configureFooter()
+        layoutUI()
+        applyGlassAppearance()
+    }
+
+    private func configurePanel() {
         panel.title = "Paste++"
+        panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.delegate = self
         panel.standardWindowButton(.closeButton)?.target = self
         panel.standardWindowButton(.closeButton)?.action = #selector(cancel)
         panel.handleKey = { [weak self] in self?.handleKey($0) ?? false }
+    }
+
+    private func configureToolbar() {
+        tabs.selectedSegment = 0
+        tabs.segmentStyle = .automatic
+        tabs.setWidth(82, forSegment: 0)
+        tabs.setWidth(82, forSegment: 1)
+        tabs.setImage(
+            NSImage(systemSymbolName: "clock", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .medium)),
+            forSegment: 0
+        )
+        tabs.setImage(
+            NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium)),
+            forSegment: 1
+        )
+        tabs.target = self
+        tabs.action = #selector(switchTab)
+        tabs.setAccessibilityLabel("记录类别")
+        if #available(macOS 26.0, *) {
+            tabs.borderShape = .capsule
+        }
 
         settingsButton.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "设置")
-        settingsButton.symbolConfiguration = .init(pointSize: 16, weight: .medium)
+        settingsButton.symbolConfiguration = .init(pointSize: 14, weight: .medium)
         settingsButton.bezelStyle = .accessoryBarAction
         settingsButton.toolTip = "设置"
         settingsButton.setAccessibilityLabel("设置")
         settingsButton.target = self
         settingsButton.action = #selector(showSettings)
-        let accessory = NSTitlebarAccessoryViewController()
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 48, height: 26))
-        settingsButton.autoresizingMask = [.minYMargin, .maxYMargin]
-        container.addSubview(settingsButton)
-        accessory.view = container
-        accessory.layoutAttribute = .right
-        panel.addTitlebarAccessoryViewController(accessory)
 
+        let toolbar = NSToolbar(identifier: "pasteplusplus.toolbar")
+        toolbar.delegate = self
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.displayMode = .iconOnly
+        toolbar.showsBaselineSeparator = false
+        toolbar.centeredItemIdentifiers = [ToolbarItemID.tabs]
+        panel.toolbar = toolbar
+        panel.toolbarStyle = .unified
+    }
+
+    private func configureSearchCapsule() {
+        searchCapsule.boxType = .custom
+        searchCapsule.cornerRadius = 20
+        searchCapsule.borderWidth = 0.75
+        searchCapsule.contentViewMargins = .zero
+
+        let click = NSClickGestureRecognizer(target: self, action: #selector(focusSearchFromCapsule))
+        searchCapsule.addGestureRecognizer(click)
+
+        searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
+        searchIcon.symbolConfiguration = .init(pointSize: 15, weight: .medium)
+        searchIcon.contentTintColor = .secondaryLabelColor
+
+        search.isBordered = false
+        search.drawsBackground = false
+        search.focusRingType = .none
         search.placeholderString = "搜索剪贴板历史（空格分隔多关键词）"
         search.setAccessibilityLabel("搜索剪贴板历史")
-        search.font = .systemFont(ofSize: 18)
+        search.font = .systemFont(ofSize: 15.5, weight: .regular)
         search.cell?.sendsActionOnEndEditing = false
         search.delegate = self
 
-        tabs.selectedSegment = 0
-        tabs.setWidth(78, forSegment: 0)
-        tabs.setWidth(78, forSegment: 1)
-        tabs.target = self
-        tabs.action = #selector(switchTab)
-        tabs.setAccessibilityLabel("记录类别")
+        searchCountBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        searchCountBadge.textColor = .tertiaryLabelColor
+        searchCountBadge.alignment = .right
+        searchCountBadge.setContentHuggingPriority(.required, for: .horizontal)
+        searchCountBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        favoriteButton.target = self
-        favoriteButton.action = #selector(saveFavorite)
-        favoriteButton.bezelStyle = .rounded
-        favoriteButton.toolTip = "收藏选中项 (⌘S)"
-        favoriteButton.isEnabled = false
+        clearSearchButton.isBordered = false
+        clearSearchButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "清除搜索")
+        clearSearchButton.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+        clearSearchButton.contentTintColor = .secondaryLabelColor
+        clearSearchButton.toolTip = "清除搜索"
+        clearSearchButton.target = self
+        clearSearchButton.action = #selector(clearSearch)
+        clearSearchButton.isHidden = true
 
-        deleteButton.target = self
-        deleteButton.action = #selector(deleteFavorite)
-        deleteButton.bezelStyle = .rounded
-        deleteButton.contentTintColor = .systemRed
-        deleteButton.toolTip = "删除选中收藏 (⌫ / ⌘⌫)"
-        deleteButton.setAccessibilityLabel("删除选中收藏")
-        deleteButton.isHidden = true
+        if let capsuleContent = searchCapsule.contentView {
+            for view in [searchIcon, search, searchCountBadge, clearSearchButton] {
+                view.translatesAutoresizingMaskIntoConstraints = false
+                capsuleContent.addSubview(view)
+            }
+            NSLayoutConstraint.activate([
+                searchIcon.leadingAnchor.constraint(equalTo: capsuleContent.leadingAnchor, constant: 14),
+                searchIcon.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
+                searchIcon.widthAnchor.constraint(equalToConstant: 18),
+                searchIcon.heightAnchor.constraint(equalToConstant: 18),
 
+                search.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 8),
+                search.trailingAnchor.constraint(equalTo: searchCountBadge.leadingAnchor, constant: -8),
+                search.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
+
+                searchCountBadge.trailingAnchor.constraint(equalTo: capsuleContent.trailingAnchor, constant: -14),
+                searchCountBadge.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
+
+                clearSearchButton.trailingAnchor.constraint(equalTo: capsuleContent.trailingAnchor, constant: -12),
+                clearSearchButton.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
+                clearSearchButton.widthAnchor.constraint(equalToConstant: 20),
+                clearSearchButton.heightAnchor.constraint(equalToConstant: 20)
+            ])
+        }
+    }
+
+    private func configureListCard() {
         let column = NSTableColumn(identifier: .init("clip"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
         table.headerView = nil
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        table.rowHeight = 36
-        table.style = .plain
-        table.usesAlternatingRowBackgroundColors = true
+        table.rowHeight = 40
+        table.intercellSpacing = NSSize(width: 0, height: 2)
+        table.style = .inset
         table.setAccessibilityLabel("剪贴板历史")
         table.dataSource = self
         table.delegate = self
         table.target = self
         table.doubleAction = #selector(doubleClick)
 
-        let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
+        scroll.drawsBackground = false
 
+        listBox.boxType = .custom
+        listBox.cornerRadius = 14
+        listBox.borderWidth = 0.75
+        listBox.contentViewMargins = .zero
+        if let listContent = listBox.contentView {
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            listContent.addSubview(scroll)
+            NSLayoutConstraint.activate([
+                scroll.topAnchor.constraint(equalTo: listContent.topAnchor, constant: 4),
+                scroll.leadingAnchor.constraint(equalTo: listContent.leadingAnchor),
+                scroll.trailingAnchor.constraint(equalTo: listContent.trailingAnchor),
+                scroll.bottomAnchor.constraint(equalTo: listContent.bottomAnchor, constant: -4)
+            ])
+        }
+
+        emptyIcon.symbolConfiguration = .init(pointSize: 24, weight: .light)
+        emptyIcon.contentTintColor = .tertiaryLabelColor
+        message.textColor = .secondaryLabelColor
+        message.font = .systemFont(ofSize: 13.5, weight: .regular)
+        emptyStack.orientation = .vertical
+        emptyStack.alignment = .centerX
+        emptyStack.spacing = 8
+        emptyStack.addArrangedSubview(emptyIcon)
+        emptyStack.addArrangedSubview(message)
+    }
+
+    private func configurePreviewCard() {
         previewBox.boxType = .custom
-        previewBox.cornerRadius = 6
-        previewBox.borderWidth = 1
-        previewBox.borderColor = .separatorColor
-        previewBox.fillColor = .controlBackgroundColor
+        previewBox.cornerRadius = 14
+        previewBox.borderWidth = 0.75
         previewBox.contentViewMargins = .zero
 
-        previewMeta.font = .systemFont(ofSize: 11)
+        previewMeta.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         previewMeta.textColor = .secondaryLabelColor
         previewMeta.lineBreakMode = .byTruncatingTail
         previewMeta.setAccessibilityLabel("预览元信息")
+        previewMeta.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        previewHint.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        previewHint.textColor = .tertiaryLabelColor
+        previewHint.alignment = .right
+        previewHint.setContentHuggingPriority(.required, for: .horizontal)
+        previewHint.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        previewDivider.boxType = .custom
+        previewDivider.borderWidth = 0
 
         previewTextView.isEditable = false
         previewTextView.isSelectable = true
@@ -167,7 +371,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         previewTextView.isVerticallyResizable = true
         previewTextView.isHorizontallyResizable = false
         previewTextView.autoresizingMask = [.width]
-        previewTextView.textContainerInset = NSSize(width: 4, height: 2)
+        previewTextView.textContainerInset = NSSize(width: 8, height: 6)
         previewTextView.textContainer?.widthTracksTextView = true
         previewTextView.textContainer?.lineFragmentPadding = 2
         previewTextView.setAccessibilityLabel("选中记录全文预览")
@@ -180,65 +384,282 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         previewScroll.drawsBackground = false
 
         if let previewContent = previewBox.contentView {
-            for view in [previewMeta, previewScroll] {
+            for view in [previewMeta, previewHint, previewDivider, previewScroll] {
                 view.translatesAutoresizingMaskIntoConstraints = false
                 previewContent.addSubview(view)
             }
             NSLayoutConstraint.activate([
-                previewMeta.topAnchor.constraint(equalTo: previewContent.topAnchor, constant: 6),
-                previewMeta.leadingAnchor.constraint(equalTo: previewContent.leadingAnchor, constant: 10),
-                previewMeta.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor, constant: -10),
-                previewScroll.topAnchor.constraint(equalTo: previewMeta.bottomAnchor, constant: 4),
-                previewScroll.leadingAnchor.constraint(equalTo: previewContent.leadingAnchor, constant: 6),
-                previewScroll.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor, constant: -6),
+                previewMeta.topAnchor.constraint(equalTo: previewContent.topAnchor, constant: 8),
+                previewMeta.leadingAnchor.constraint(equalTo: previewContent.leadingAnchor, constant: 12),
+                previewMeta.trailingAnchor.constraint(equalTo: previewHint.leadingAnchor, constant: -10),
+
+                previewHint.centerYAnchor.constraint(equalTo: previewMeta.centerYAnchor),
+                previewHint.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor, constant: -12),
+
+                previewDivider.topAnchor.constraint(equalTo: previewMeta.bottomAnchor, constant: 7),
+                previewDivider.leadingAnchor.constraint(equalTo: previewContent.leadingAnchor, constant: 12),
+                previewDivider.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor, constant: -12),
+                previewDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+                previewScroll.topAnchor.constraint(equalTo: previewDivider.bottomAnchor, constant: 2),
+                previewScroll.leadingAnchor.constraint(equalTo: previewContent.leadingAnchor, constant: 4),
+                previewScroll.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor, constant: -4),
                 previewScroll.bottomAnchor.constraint(equalTo: previewContent.bottomAnchor, constant: -6)
             ])
         }
+    }
 
-        message.textColor = .secondaryLabelColor
-        message.font = .systemFont(ofSize: 14)
+    private func configureFooter() {
         footer.textColor = .secondaryLabelColor
-        footer.font = .systemFont(ofSize: 12)
+        footer.font = .systemFont(ofSize: 11.5, weight: .regular)
         footer.lineBreakMode = .byTruncatingTail
 
-        guard let content = panel.contentView else { return }
-        for view in [search, tabs, scroll, message, previewBox, footer, favoriteButton, deleteButton] {
+        favoriteButton.target = self
+        favoriteButton.action = #selector(saveFavorite)
+        favoriteButton.imagePosition = .imageLeading
+        favoriteButton.font = .systemFont(ofSize: 12.5, weight: .medium)
+        favoriteButton.toolTip = "收藏选中项 (⌘S)"
+        favoriteButton.isEnabled = false
+
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteFavorite)
+        deleteButton.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        deleteButton.imagePosition = .imageLeading
+        deleteButton.font = .systemFont(ofSize: 12.5, weight: .medium)
+        deleteButton.contentTintColor = .systemRed
+        deleteButton.toolTip = "删除选中收藏 (⌫ / ⌘⌫)"
+        deleteButton.setAccessibilityLabel("删除选中收藏")
+        deleteButton.isHidden = true
+    }
+
+    private func layoutUI() {
+        uiContainer.autoresizingMask = [.width, .height]
+        for view in [searchCapsule, listBox, emptyStack, previewBox, footer, favoriteButton, deleteButton] {
             view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
+            uiContainer.addSubview(view)
         }
+
+        let topConstraint = searchCapsule.topAnchor.constraint(
+            equalTo: uiContainer.topAnchor,
+            constant: computedHeaderInset()
+        )
+        searchTopConstraint = topConstraint
+
         NSLayoutConstraint.activate([
-            search.topAnchor.constraint(equalTo: content.topAnchor, constant: 41),
-            search.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            search.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            search.heightAnchor.constraint(equalToConstant: 34),
-            tabs.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 10),
-            tabs.leadingAnchor.constraint(equalTo: search.leadingAnchor),
-            scroll.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 10),
-            scroll.leadingAnchor.constraint(equalTo: search.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: search.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: previewBox.topAnchor, constant: -10),
-            previewBox.leadingAnchor.constraint(equalTo: search.leadingAnchor),
-            previewBox.trailingAnchor.constraint(equalTo: search.trailingAnchor),
+            topConstraint,
+            searchCapsule.leadingAnchor.constraint(equalTo: uiContainer.leadingAnchor, constant: 16),
+            searchCapsule.trailingAnchor.constraint(equalTo: uiContainer.trailingAnchor, constant: -16),
+            searchCapsule.heightAnchor.constraint(equalToConstant: 40),
+
+            listBox.topAnchor.constraint(equalTo: searchCapsule.bottomAnchor, constant: 10),
+            listBox.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor),
+            listBox.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
+            listBox.bottomAnchor.constraint(equalTo: previewBox.topAnchor, constant: -10),
+
+            previewBox.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor),
+            previewBox.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
             previewBox.bottomAnchor.constraint(equalTo: favoriteButton.topAnchor, constant: -10),
-            previewBox.heightAnchor.constraint(equalToConstant: 108),
-            footer.leadingAnchor.constraint(equalTo: search.leadingAnchor),
+            previewBox.heightAnchor.constraint(equalToConstant: 118),
+
+            footer.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor, constant: 4),
             footer.trailingAnchor.constraint(equalTo: favoriteButton.leadingAnchor, constant: -12),
             footer.centerYAnchor.constraint(equalTo: favoriteButton.centerYAnchor),
-            favoriteButton.trailingAnchor.constraint(equalTo: search.trailingAnchor),
-            favoriteButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
-            favoriteButton.widthAnchor.constraint(equalToConstant: 106),
-            deleteButton.trailingAnchor.constraint(equalTo: search.trailingAnchor),
-            deleteButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
-            deleteButton.widthAnchor.constraint(equalToConstant: 106),
-            message.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
-            message.centerYAnchor.constraint(equalTo: scroll.centerYAnchor)
+
+            favoriteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
+            favoriteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
+            favoriteButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 92),
+            favoriteButton.heightAnchor.constraint(equalToConstant: 28),
+
+            deleteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
+            deleteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
+            deleteButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 86),
+            deleteButton.heightAnchor.constraint(equalToConstant: 28),
+
+            emptyStack.centerXAnchor.constraint(equalTo: listBox.centerXAnchor),
+            emptyStack.centerYAnchor.constraint(equalTo: listBox.centerYAnchor)
         ])
     }
+
+    private func computedHeaderInset() -> CGFloat {
+        let chromeHeight = panel.frame.height - panel.contentLayoutRect.height
+        return max(48, chromeHeight + 4)
+    }
+
+    // MARK: - NSToolbarDelegate
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, ToolbarItemID.tabs, ToolbarItemID.settings]
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, ToolbarItemID.tabs, .flexibleSpace, ToolbarItemID.settings]
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        switch itemIdentifier {
+        case ToolbarItemID.tabs:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "记录类别"
+            item.view = tabs
+            return item
+        case ToolbarItemID.settings:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = "设置"
+            item.view = settingsButton
+            return item
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Liquid Glass Styling
+
+    func updateGlassAppearance(enabled: Bool) {
+        liquidGlassEnabled = enabled
+        applyGlassAppearance()
+    }
+
+    func refreshAppearance() {
+        applyGlassAppearance()
+    }
+
+    private func applyGlassAppearance() {
+        let wasEditingSearch = isEditingSearch
+        let contentSize = panel.contentRect(forFrameRect: panel.frame).size
+        let contentBounds = NSRect(origin: .zero, size: contentSize)
+
+        searchTopConstraint?.constant = computedHeaderInset()
+
+        if liquidGlassEnabled {
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+
+            if #available(macOS 26.0, *) {
+                let glassView: NSGlassEffectView
+                if let existing = glassHostView as? NSGlassEffectView {
+                    glassView = existing
+                } else {
+                    glassView = NSGlassEffectView(frame: contentBounds)
+                    glassView.autoresizingMask = [.width, .height]
+                    glassView.cornerRadius = 18
+                    if #available(macOS 27.0, *) {
+                        glassView.effectIsInteractive = true
+                    }
+                    glassHostView = glassView
+                }
+
+                glassView.style = .clear
+                glassView.tintColor = Self.dynamicColor(.windowBackgroundColor, alpha: 0.11)
+
+                uiContainer.frame = contentBounds
+                if glassView.contentView !== uiContainer {
+                    glassView.contentView = uiContainer
+                }
+                if panel.contentView !== glassView {
+                    glassView.frame = contentBounds
+                    panel.contentView = glassView
+                }
+
+                favoriteButton.bezelStyle = .glass
+                favoriteButton.borderShape = .capsule
+                deleteButton.bezelStyle = .glass
+                deleteButton.borderShape = .capsule
+                settingsButton.bezelStyle = .glass
+                settingsButton.borderShape = .circle
+            } else {
+                let effectView: NSVisualEffectView
+                if let existing = glassHostView as? NSVisualEffectView {
+                    effectView = existing
+                } else {
+                    effectView = NSVisualEffectView(frame: contentBounds)
+                    effectView.autoresizingMask = [.width, .height]
+                    effectView.blendingMode = .behindWindow
+                    effectView.state = .followsWindowActiveState
+                    glassHostView = effectView
+                }
+                effectView.material = .hudWindow
+                uiContainer.frame = effectView.bounds
+                if uiContainer.superview !== effectView {
+                    uiContainer.removeFromSuperview()
+                    effectView.addSubview(uiContainer)
+                }
+                if panel.contentView !== effectView {
+                    effectView.frame = contentBounds
+                    panel.contentView = effectView
+                }
+
+                favoriteButton.bezelStyle = .rounded
+                deleteButton.bezelStyle = .rounded
+                settingsButton.bezelStyle = .accessoryBarAction
+            }
+
+            let rimColor = Self.dynamicColor(.separatorColor, alpha: 0.27)
+            searchCapsule.fillColor = Self.dynamicColor(.controlBackgroundColor, alpha: 0.32)
+            searchCapsule.borderColor = rimColor
+
+            scroll.drawsBackground = false
+            table.backgroundColor = .clear
+            table.usesAlternatingRowBackgroundColors = false
+
+            listBox.fillColor = Self.dynamicColor(.controlBackgroundColor, alpha: 0.25)
+            listBox.borderColor = rimColor
+
+            previewBox.fillColor = Self.dynamicColor(.controlBackgroundColor, alpha: 0.32)
+            previewBox.borderColor = rimColor
+            previewDivider.fillColor = rimColor
+        } else {
+            panel.isOpaque = true
+            panel.backgroundColor = .windowBackgroundColor
+
+            if #available(macOS 26.0, *), let glassView = glassHostView as? NSGlassEffectView {
+                glassView.contentView = nil
+            } else {
+                uiContainer.removeFromSuperview()
+            }
+            if panel.contentView !== uiContainer {
+                uiContainer.frame = contentBounds
+                panel.contentView = uiContainer
+            }
+
+            favoriteButton.bezelStyle = .rounded
+            deleteButton.bezelStyle = .rounded
+            settingsButton.bezelStyle = .accessoryBarAction
+
+            searchCapsule.fillColor = .textBackgroundColor
+            searchCapsule.borderColor = .separatorColor
+
+            scroll.drawsBackground = false
+            table.backgroundColor = .clear
+            table.usesAlternatingRowBackgroundColors = true
+
+            listBox.fillColor = .controlBackgroundColor
+            listBox.borderColor = .separatorColor
+
+            previewBox.fillColor = .controlBackgroundColor
+            previewBox.borderColor = .separatorColor
+            previewDivider.fillColor = .separatorColor
+        }
+
+        updateActionButtons()
+        if wasEditingSearch && panel.isVisible {
+            panel.makeFirstResponder(search)
+        }
+        panel.contentView?.needsDisplay = true
+        panel.invalidateShadow()
+    }
+
+    // MARK: - Presentation & Focus
 
     func show() {
         searchDebounceWork?.cancel()
         searchDebounceWork = nil
         search.stringValue = ""
+        searchTopConstraint?.constant = computedHeaderInset()
         refresh(resetSelection: true)
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         if let frame = screen?.visibleFrame {
@@ -306,11 +727,23 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         }
     }
 
+    @objc private func focusSearchFromCapsule() {
+        focusSearchField()
+    }
+
+    @objc private func clearSearch() {
+        searchDebounceWork?.cancel()
+        searchDebounceWork = nil
+        search.stringValue = ""
+        refresh(resetSelection: true)
+        focusSearchField()
+    }
+
     @objc func showSettings() {
         guard panel.isVisible, NSApp.modalWindow == nil else { return }
         isShowingSettingsMenu = true
         let point = NSPoint(x: settingsButton.bounds.maxX - settingsMenu.size.width,
-                            y: settingsButton.bounds.minY)
+                            y: settingsButton.bounds.minY - 4)
         settingsMenu.popUp(positioning: nil, at: point, in: settingsButton)
         isShowingSettingsMenu = false
         if hideOnDeactivate, panel.isVisible, !NSApp.isActive, NSApp.modalWindow == nil {
@@ -319,6 +752,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         }
     }
 
+    // MARK: - Refresh & Search
+
     func refresh(resetSelection: Bool = false) {
         let previous = table.selectedRow
         let selected = results.indices.contains(previous) ? results[previous] : nil
@@ -326,12 +761,27 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         results = history.search(search.stringValue, in: selectedTab)
         table.reloadData()
 
+        let hasSearchText = !search.stringValue.isEmpty
+        clearSearchButton.isHidden = !hasSearchText
+        searchCountBadge.isHidden = hasSearchText
+
+        if selectedTab == .favorites {
+            searchCountBadge.stringValue = "\(results.count) 条收藏"
+        } else {
+            searchCountBadge.stringValue = "\(history.clips.count)/\(history.limit)"
+        }
+
         if results.isEmpty {
             if activeSearchTokens.isEmpty {
+                emptyIcon.image = NSImage(
+                    systemSymbolName: selectedTab == .recent ? "clipboard" : "star",
+                    accessibilityDescription: nil
+                )
                 message.stringValue = selectedTab == .recent
                     ? "复制的文本会出现在这里"
-                    : "在「历史」中选择一条记录并收藏"
+                    : "在「历史」中选择一条记录并按 ⌘S 收藏"
             } else {
+                emptyIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
                 message.stringValue = "没有匹配的记录"
             }
         } else {
@@ -340,15 +790,20 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             }
             select(resetSelection ? 0 : retained ?? 0)
         }
-        message.isHidden = !results.isEmpty
+        emptyStack.isHidden = !results.isEmpty
+
         if selectedTab == .favorites {
-            let deleteHint = search.stringValue.isEmpty ? "⌫ 删除" : "⌘⌫ 删除"
-            footer.stringValue = "\(results.count) 条收藏   ·   ↑ ↓ 选择   ·   \(deleteHint)   ·   ↩ 粘贴   ·   Esc 取消"
+            let deleteHint = hasSearchText ? "⌘⌫ 删除" : "⌫ 删除"
+            footer.stringValue = "↑↓ 选择   ·   Tab 切换   ·   \(deleteHint)   ·   ↩ 粘贴   ·   Esc 关闭"
+            footer.textColor = .secondaryLabelColor
         } else if history.remainingCapacity == 0 {
-            footer.stringValue = "\(history.clips.count)/\(history.limit) 条，新记录将替换最旧的记录   ·   ⌘S 收藏   ·   ↩ 粘贴"
+            footer.stringValue = "已达 \(history.limit) 条上限，新记录将替换最旧项   ·   ↩ 粘贴   ·   Esc 关闭"
+            footer.textColor = .secondaryLabelColor
         } else {
-            footer.stringValue = "\(history.clips.count)/\(history.limit) 条   ·   ↑ ↓ 选择   ·   ⌘S 收藏   ·   ↩ 粘贴   ·   Esc 取消"
+            footer.stringValue = "↑↓ 选择   ·   Tab 切换   ·   ⌘S 收藏   ·   ↩ 粘贴   ·   Esc 关闭"
+            footer.textColor = .secondaryLabelColor
         }
+
         updateActionButtons()
         updatePreview()
     }
@@ -356,8 +811,12 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     func controlTextDidChange(_ notification: Notification) {
         searchDebounceWork?.cancel()
         searchDebounceWork = nil
+        let hasText = !search.stringValue.isEmpty
+        clearSearchButton.isHidden = !hasText
+        searchCountBadge.isHidden = hasText
+
         let sourceCount = selectedTab == .recent ? history.clips.count : history.search("", in: .favorites).count
-        if search.stringValue.isEmpty || sourceCount < Self.searchDebounceThreshold {
+        if !hasText || sourceCount < Self.searchDebounceThreshold {
             refresh(resetSelection: true)
             return
         }
@@ -377,6 +836,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         refresh(resetSelection: true)
     }
 
+    // MARK: - Table View
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         updateActionButtons()
         updatePreview()
@@ -387,30 +848,32 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let identifier = NSUserInterfaceItemIdentifier("clipCell")
-        let cell: NSTableCellView
-        if let existing = tableView.makeView(withIdentifier: identifier, owner: nil) as? NSTableCellView {
+        let cell: ClipCellView
+        if let existing = tableView.makeView(withIdentifier: ClipCellView.reuseIdentifier, owner: nil) as? ClipCellView {
             cell = existing
         } else {
-            cell = NSTableCellView()
-            cell.identifier = identifier
-            let label = NSTextField(labelWithString: "")
-            label.font = Self.cellFont
-            label.lineBreakMode = .byTruncatingTail
-            label.maximumNumberOfLines = 1
-            label.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(label)
-            cell.textField = label
-            NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 12),
-                label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -12),
-                label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
-            ])
+            cell = ClipCellView()
         }
 
-        let display = displayText(for: results[row].text)
-        let (attributed, _) = highlightedText(display, font: Self.cellFont, tokens: activeSearchTokens)
-        cell.textField?.attributedStringValue = attributed
+        let clip = results[row]
+        let isFav = selectedTab == .favorites || history.isFavorite(clip)
+        if isFav {
+            cell.iconView.image = NSImage(systemSymbolName: "star.fill", accessibilityDescription: "已收藏")
+            cell.iconView.contentTintColor = .systemYellow
+        } else {
+            cell.iconView.image = NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: nil)
+            cell.iconView.contentTintColor = .tertiaryLabelColor
+        }
+
+        let display = displayText(for: clip.text)
+        let (attributed, _) = highlightedText(
+            display,
+            font: ClipCellView.titleFont,
+            highlightFont: ClipCellView.highlightFont,
+            tokens: activeSearchTokens
+        )
+        cell.titleLabel.attributedStringValue = attributed
+        cell.timeLabel.stringValue = Self.formatShortTimestamp(clip.copiedAt)
         return cell
     }
 
@@ -426,6 +889,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
     private func highlightedText(
         _ text: String,
         font: NSFont,
+        highlightFont: NSFont,
         tokens: [String],
         baseColor: NSColor = .labelColor
     ) -> (NSAttributedString, NSRange?) {
@@ -439,8 +903,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         guard !tokens.isEmpty else { return (attributed, nil) }
 
         let nsText = text as NSString
-        let highlightFont = NSFont.monospacedSystemFont(ofSize: font.pointSize, weight: .semibold)
-        let highlightColor = NSColor.systemYellow.withAlphaComponent(0.35)
+        let highlightColor = NSColor.systemYellow.withAlphaComponent(0.32)
         var firstMatch: NSRange?
 
         for token in tokens where !token.isEmpty {
@@ -462,10 +925,13 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         return (attributed, firstMatch)
     }
 
+    // MARK: - Preview
+
     private func updatePreview() {
         let row = table.selectedRow
         guard results.indices.contains(row) else {
-            previewMeta.stringValue = "预览"
+            previewMeta.stringValue = "全文预览"
+            previewHint.stringValue = ""
             previewTextView.textStorage?.setAttributedString(NSAttributedString(
                 string: "选中一条记录以预览完整内容",
                 attributes: [
@@ -484,9 +950,15 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
             metaParts.append("\(lineCount) 行")
         }
         if history.isFavorite(clip) {
-            metaParts.append("已收藏")
+            metaParts.append("★ 已收藏")
         }
         previewMeta.stringValue = metaParts.joined(separator: "  ·  ")
+
+        if selectedTab == .favorites {
+            previewHint.stringValue = search.stringValue.isEmpty ? "⌫ 删除  ·  ↩ 粘贴" : "⌘⌫ 删除  ·  ↩ 粘贴"
+        } else {
+            previewHint.stringValue = history.isFavorite(clip) ? "↩ 粘贴" : "⌘S 收藏  ·  ↩ 粘贴"
+        }
 
         let previewString: String
         if charCount > Self.previewCharacterLimit {
@@ -495,7 +967,12 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         } else {
             previewString = clip.text
         }
-        let (attributed, firstMatch) = highlightedText(previewString, font: Self.previewFont, tokens: activeSearchTokens)
+        let (attributed, firstMatch) = highlightedText(
+            previewString,
+            font: Self.previewFont,
+            highlightFont: Self.previewHighlightFont,
+            tokens: activeSearchTokens
+        )
         previewTextView.textStorage?.setAttributedString(attributed)
         if let firstMatch {
             previewTextView.scrollRangeToVisible(firstMatch)
@@ -521,6 +998,22 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         }
         return fullDateFormatter.string(from: date)
     }
+
+    private static func formatShortTimestamp(_ date: Date, now: Date = Date()) -> String {
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed < 60 && elapsed >= -5 {
+            return "刚刚"
+        }
+        if elapsed >= 60 && elapsed < 3_600 {
+            return "\(Int(elapsed / 60)) 分钟前"
+        }
+        if elapsed >= 3_600 && elapsed < 86_400 {
+            return "\(Int(elapsed / 3_600)) 小时前"
+        }
+        return shortDateFormatter.string(from: date)
+    }
+
+    // MARK: - Keyboard Navigation
 
     private func handleKey(_ event: NSEvent) -> Bool {
         guard (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
@@ -604,13 +1097,26 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         panel.makeFirstResponder(search)
     }
 
+    // MARK: - Actions
+
     private func updateActionButtons() {
         let row = table.selectedRow
         let hasSelection = results.indices.contains(row)
         let alreadySaved = hasSelection && history.isFavorite(results[row])
+
         favoriteButton.isHidden = selectedTab == .favorites
-        favoriteButton.title = alreadySaved ? "已收藏" : "收藏选中项"
+        favoriteButton.title = alreadySaved ? "已收藏" : "收藏"
+        favoriteButton.image = NSImage(
+            systemSymbolName: alreadySaved ? "star.fill" : "star",
+            accessibilityDescription: nil
+        )?.withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        favoriteButton.contentTintColor = alreadySaved ? .systemYellow : nil
         favoriteButton.isEnabled = selectedTab == .recent && hasSelection && !alreadySaved
+
+        if #available(macOS 26.0, *), liquidGlassEnabled {
+            favoriteButton.tintProminence = favoriteButton.isEnabled ? .secondary : .none
+        }
+
         deleteButton.isHidden = selectedTab == .recent
         deleteButton.isEnabled = selectedTab == .favorites && hasSelection
     }
@@ -620,6 +1126,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NS
         guard selectedTab == .recent, results.indices.contains(row) else { return }
         do {
             try history.addFavorite(results[row])
+            table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
             updateActionButtons()
             updatePreview()
         } catch {

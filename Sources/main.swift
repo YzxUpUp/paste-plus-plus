@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
     private var shortcut = Shortcut.load()
     private var autoPasteEnabled = UserDefaults.standard.object(forKey: "autoPasteEnabled") as? Bool ?? true
     private var hideOnDeactivate = UserDefaults.standard.bool(forKey: "hideOnDeactivate")
+    private var liquidGlassEnabled = UserDefaults.standard.object(forKey: "liquidGlassEnabled") as? Bool ?? true
     private var appearance = Appearance(
         rawValue: UserDefaults.standard.string(forKey: Appearance.preferenceKey) ?? ""
     ) ?? .system
@@ -66,6 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         configureStatusItem()
 
         window.hideOnDeactivate = hideOnDeactivate
+        window.updateGlassAppearance(enabled: liquidGlassEnabled)
         window.onChoose = { [weak self] clip in self?.paste(clip) }
         window.onCancel = { [weak self] in self?.returnToOriginalApp() }
         window.onDismiss = { [weak self] in self?.pasteTarget = nil }
@@ -126,6 +128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         if let autoHide = menu.items.first(where: { $0.tag == 6 }) {
             autoHide.state = hideOnDeactivate ? .on : .off
         }
+        if let liquidGlass = menu.items.first(where: { $0.tag == 7 }) {
+            liquidGlass.state = liquidGlassEnabled ? .on : .off
+        }
     }
 
     private func configureStatusItem() {
@@ -159,6 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         menu.delegate = self
         menu.addItem(menuItem("快捷键…", #selector(configureShortcut)))
         menu.addItem(appearanceMenuItem())
+        let liquidGlass = menuItem("液态玻璃", #selector(toggleLiquidGlass))
+        liquidGlass.tag = 7
+        menu.addItem(liquidGlass)
         menu.addItem(menuItem("历史记录上限…", #selector(configureHistoryLimit)))
         let access = menuItem("启用自动粘贴", #selector(toggleAutoPaste))
         access.tag = 2
@@ -206,6 +214,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         for item in sender.menu?.items ?? [] {
             item.state = item === sender ? .on : .off
         }
+        window.refreshAppearance()
+    }
+
+    @objc private func toggleLiquidGlass() {
+        liquidGlassEnabled.toggle()
+        UserDefaults.standard.set(liquidGlassEnabled, forKey: "liquidGlassEnabled")
+        window.updateGlassAppearance(enabled: liquidGlassEnabled)
     }
 
     private var frontmostExternalApp: NSRunningApplication? {
