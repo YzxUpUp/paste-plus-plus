@@ -43,6 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
     private var autoPasteEnabled = UserDefaults.standard.object(forKey: "autoPasteEnabled") as? Bool ?? true
     private var hideOnDeactivate = UserDefaults.standard.bool(forKey: "hideOnDeactivate")
     private var liquidGlassEnabled = UserDefaults.standard.object(forKey: "liquidGlassEnabled") as? Bool ?? true
+    private var layoutMode = HistoryWindow.LayoutMode(
+        rawValue: UserDefaults.standard.string(forKey: HistoryWindow.LayoutMode.preferenceKey) ?? ""
+    ) ?? .horizontal
     private var appearance = Appearance(
         rawValue: UserDefaults.standard.string(forKey: Appearance.preferenceKey) ?? ""
     ) ?? .system
@@ -67,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         configureStatusItem()
 
         window.hideOnDeactivate = hideOnDeactivate
+        window.updateLayoutMode(layoutMode, animated: false)
         window.updateGlassAppearance(enabled: liquidGlassEnabled)
         window.onChoose = { [weak self] clip in self?.paste(clip) }
         window.onCancel = { [weak self] in self?.returnToOriginalApp() }
@@ -164,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         menu.delegate = self
         menu.addItem(menuItem("快捷键…", #selector(configureShortcut)))
         menu.addItem(appearanceMenuItem())
+        menu.addItem(layoutModeMenuItem())
         let liquidGlass = menuItem("液态玻璃", #selector(toggleLiquidGlass))
         liquidGlass.tag = 7
         menu.addItem(liquidGlass)
@@ -203,6 +208,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         let item = menuItem("外观", nil)
         item.submenu = submenu
         return item
+    }
+
+    private func layoutModeMenuItem() -> NSMenuItem {
+        let submenu = NSMenu(title: "视图布局")
+        for option in HistoryWindow.LayoutMode.allCases {
+            let item = menuItem(option.title, #selector(selectLayoutMode(_:)))
+            item.representedObject = option.rawValue
+            item.state = option == layoutMode ? .on : .off
+            submenu.addItem(item)
+        }
+        let item = menuItem("视图布局", nil)
+        item.submenu = submenu
+        return item
+    }
+
+    @objc private func selectLayoutMode(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String,
+              let selected = HistoryWindow.LayoutMode(rawValue: value) else { return }
+        layoutMode = selected
+        UserDefaults.standard.set(selected.rawValue, forKey: HistoryWindow.LayoutMode.preferenceKey)
+        for item in sender.menu?.items ?? [] {
+            item.state = item === sender ? .on : .off
+        }
+        window.updateLayoutMode(selected)
     }
 
     @objc private func selectAppearance(_ sender: NSMenuItem) {

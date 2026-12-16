@@ -73,6 +73,27 @@ private final class ClipCellView: NSTableCellView {
 @MainActor
 final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
                            NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+    enum LayoutMode: String, CaseIterable {
+        case horizontal
+        case vertical
+
+        static let preferenceKey = "windowLayoutMode"
+
+        var title: String {
+            switch self {
+            case .horizontal: "左右视图"
+            case .vertical: "上下视图"
+            }
+        }
+
+        var panelSize: NSSize {
+            switch self {
+            case .horizontal: NSSize(width: 860, height: 520)
+            case .vertical: NSSize(width: 600, height: 560)
+            }
+        }
+    }
+
     private enum ToolbarItemID {
         static let tabs = NSToolbarItem.Identifier("pasteplusplus.tabs")
         static let settings = NSToolbarItem.Identifier("pasteplusplus.settings")
@@ -107,13 +128,15 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     private let panel = HistoryPanel(
-        contentRect: NSRect(x: 0, y: 0, width: 600, height: 560),
+        contentRect: NSRect(origin: .zero, size: LayoutMode.horizontal.panelSize),
         styleMask: [.titled, .closable, .fullSizeContentView],
         backing: .buffered, defer: false
     )
-    private let uiContainer = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 560))
+    private let uiContainer = NSView(frame: NSRect(origin: .zero, size: LayoutMode.horizontal.panelSize))
     private var glassHostView: NSView?
     private var searchTopConstraint: NSLayoutConstraint?
+    private var verticalLayoutConstraints: [NSLayoutConstraint] = []
+    private var horizontalLayoutConstraints: [NSLayoutConstraint] = []
 
     private let settingsButton = NSButton(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
     private let settingsMenu: NSMenu
@@ -150,6 +173,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     private var pendingSearchFocus = false
     private var isShowingSettingsMenu = false
     private var liquidGlassEnabled = true
+    private var layoutMode: LayoutMode = .horizontal
     private var selectedTab: History.Tab { tabs.selectedSegment == 0 ? .recent : .favorites }
     private var isEditingSearch: Bool {
         guard let editor = search.currentEditor() else { return false }
@@ -452,6 +476,25 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             searchCapsule.trailingAnchor.constraint(equalTo: uiContainer.trailingAnchor, constant: -16),
             searchCapsule.heightAnchor.constraint(equalToConstant: 40),
 
+            footer.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor, constant: 4),
+            footer.trailingAnchor.constraint(equalTo: favoriteButton.leadingAnchor, constant: -12),
+            footer.centerYAnchor.constraint(equalTo: favoriteButton.centerYAnchor),
+
+            favoriteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
+            favoriteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
+            favoriteButton.widthAnchor.constraint(equalToConstant: 104),
+            favoriteButton.heightAnchor.constraint(equalToConstant: 28),
+
+            deleteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
+            deleteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
+            deleteButton.widthAnchor.constraint(equalToConstant: 96),
+            deleteButton.heightAnchor.constraint(equalToConstant: 28),
+
+            emptyStack.centerXAnchor.constraint(equalTo: listBox.centerXAnchor),
+            emptyStack.centerYAnchor.constraint(equalTo: listBox.centerYAnchor)
+        ])
+
+        verticalLayoutConstraints = [
             listBox.topAnchor.constraint(equalTo: searchCapsule.bottomAnchor, constant: 10),
             listBox.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor),
             listBox.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
@@ -460,25 +503,62 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             previewBox.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor),
             previewBox.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
             previewBox.bottomAnchor.constraint(equalTo: favoriteButton.topAnchor, constant: -10),
-            previewBox.heightAnchor.constraint(equalToConstant: 118),
+            previewBox.heightAnchor.constraint(equalToConstant: 118)
+        ]
 
-            footer.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor, constant: 4),
-            footer.trailingAnchor.constraint(equalTo: favoriteButton.leadingAnchor, constant: -12),
-            footer.centerYAnchor.constraint(equalTo: favoriteButton.centerYAnchor),
+        horizontalLayoutConstraints = [
+            listBox.topAnchor.constraint(equalTo: searchCapsule.bottomAnchor, constant: 10),
+            listBox.leadingAnchor.constraint(equalTo: searchCapsule.leadingAnchor),
+            listBox.bottomAnchor.constraint(equalTo: favoriteButton.topAnchor, constant: -10),
+            listBox.widthAnchor.constraint(equalTo: searchCapsule.widthAnchor, multiplier: 0.47),
 
-            favoriteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
-            favoriteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
-            favoriteButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 92),
-            favoriteButton.heightAnchor.constraint(equalToConstant: 28),
+            previewBox.topAnchor.constraint(equalTo: searchCapsule.bottomAnchor, constant: 10),
+            previewBox.leadingAnchor.constraint(equalTo: listBox.trailingAnchor, constant: 10),
+            previewBox.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
+            previewBox.bottomAnchor.constraint(equalTo: favoriteButton.topAnchor, constant: -10)
+        ]
 
-            deleteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
-            deleteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
-            deleteButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 86),
-            deleteButton.heightAnchor.constraint(equalToConstant: 28),
+        NSLayoutConstraint.activate(horizontalLayoutConstraints)
+    }
 
-            emptyStack.centerXAnchor.constraint(equalTo: listBox.centerXAnchor),
-            emptyStack.centerYAnchor.constraint(equalTo: listBox.centerYAnchor)
-        ])
+    func updateLayoutMode(_ mode: LayoutMode, animated: Bool = true) {
+        let changed = layoutMode != mode
+        layoutMode = mode
+
+        if mode == .vertical {
+            NSLayoutConstraint.deactivate(horizontalLayoutConstraints)
+            NSLayoutConstraint.activate(verticalLayoutConstraints)
+        } else {
+            NSLayoutConstraint.deactivate(verticalLayoutConstraints)
+            NSLayoutConstraint.activate(horizontalLayoutConstraints)
+        }
+
+        let targetSize = mode.panelSize
+        let currentFrame = panel.frame
+        if currentFrame.size != targetSize {
+            var newOrigin = NSPoint(
+                x: currentFrame.midX - targetSize.width / 2,
+                y: currentFrame.midY - targetSize.height / 2
+            )
+            let screen = panel.screen
+                ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+                ?? NSScreen.main
+            if let visible = screen?.visibleFrame {
+                newOrigin.x = max(visible.minX + 12, min(visible.maxX - targetSize.width - 12, newOrigin.x))
+                newOrigin.y = max(visible.minY + 12, min(visible.maxY - targetSize.height - 12, newOrigin.y))
+            }
+            let newFrame = NSRect(origin: newOrigin, size: targetSize)
+            panel.setFrame(newFrame, display: true, animate: animated && panel.isVisible && changed)
+        }
+
+        let contentSize = panel.contentRect(forFrameRect: panel.frame).size
+        let contentBounds = NSRect(origin: .zero, size: contentSize)
+        glassHostView?.frame = contentBounds
+        uiContainer.frame = contentBounds
+        searchTopConstraint?.constant = computedHeaderInset()
+        table.sizeLastColumnToFit()
+        panel.contentView?.needsLayout = true
+        panel.invalidateShadow()
     }
 
     private func computedHeaderInset() -> CGFloat {
