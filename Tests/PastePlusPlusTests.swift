@@ -23,8 +23,9 @@ private func testHistoryDeduplicationAndPersistence() async throws {
     defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
 
     let historyFile = tempDir.appending(path: "history.json")
-    let history = History(file: historyFile, defaults: defaults, saveDebounceInterval: 0.1)
+    let history = History(file: historyFile, defaults: defaults)
 
+    try history.load()
     // Capacity & deduplication move-to-top without evicting oldest unique clip
     for i in 1...100 {
         let outcome = history.record("item-\(i)", at: Date(timeIntervalSince1970: Double(i)))
@@ -47,7 +48,7 @@ private func testHistoryDeduplicationAndPersistence() async throws {
 
     // Flush & reload
     history.flush()
-    let reloaded = History(file: historyFile, defaults: defaults, saveDebounceInterval: 0.1)
+    let reloaded = History(file: historyFile, defaults: defaults)
     try reloaded.load()
     try expect(reloaded.clips.count == 100, "Reloaded count should match")
     try expect(reloaded.clips.first?.text == maxValid, "Reloaded newest clip should match")
@@ -59,14 +60,16 @@ private func testHistoryDeduplicationAndPersistence() async throws {
         Clip(text: "alpha beta", copiedAt: Date(timeIntervalSince1970: 20)),
         Clip(text: "你好 Swift 世界", copiedAt: Date(timeIntervalSince1970: 10))
     ]
-    try JSONEncoder().encode(legacy).write(to: historyFile, options: .atomic)
-    let legacyHistory = History(file: historyFile, defaults: defaults, saveDebounceInterval: 0.08)
+    let legacyFile = tempDir.appending(path: "legacy.json")
+    let original = try JSONEncoder().encode(legacy)
+    try original.write(to: legacyFile)
+    let legacyHistory = History(file: legacyFile, defaults: defaults)
     try legacyHistory.load()
     try expect(legacyHistory.clips.map(\.text) == ["alpha beta", "hello world", "你好 Swift 世界"],
                "Legacy duplicates should be collapsed keeping newest")
-    try await Task.sleep(for: .milliseconds(200))
-    let cleaned = try JSONDecoder().decode([Clip].self, from: Data(contentsOf: historyFile))
-    try expect(cleaned.count == 3, "Cleaned legacy history should persist to disk")
+    try legacyHistory.load()
+    let unchanged = try Data(contentsOf: legacyFile)
+    try expect(unchanged == original && legacyHistory.clips.count == 3, "Legacy JSON must stay intact")
 
     // Multi-token whitespace AND search
     try expect(History.searchTokens(for: "  git   push\tmain ") == ["git", "push", "main"], "Token splitting should trim whitespace")
@@ -75,12 +78,11 @@ private func testHistoryDeduplicationAndPersistence() async throws {
     try expect(legacyHistory.search("swift 世界").map(\.text) == ["你好 Swift 世界"], "Chinese + English case-insensitive search should match")
     try expect(legacyHistory.search("alpha missing").isEmpty, "Missing token should return empty results")
 
-    // Race safety: pending debounce cancelled by clear()
+    // Race safety: queued writes must finish before clear()
     legacyHistory.record("transient-entry")
     try legacyHistory.clear()
-    try await Task.sleep(for: .milliseconds(200))
-    let afterClear = try JSONDecoder().decode([Clip].self, from: Data(contentsOf: historyFile))
-    try expect(afterClear.isEmpty, "Disk must stay empty after clear()")
+    try legacyHistory.load()
+    try expect(legacyHistory.clips.isEmpty, "Clear must persist without reimporting legacy JSON")
 
     // Favorites independence & setLimit truncation
     try legacyHistory.setLimit(200)
@@ -198,13 +200,14 @@ private func testProtectionAndDeletion() throws {
     try expect(history.clips.count == 1 && history.clips[0].source == app, "Deletion or source persistence failed")
     try expect(history.isFavorite(clip), "Deleting history must preserve favorites")
     let broken = Data("broken".utf8)
-    try broken.write(to: file)
+    let database = dir.appending(path: "history.sqlite3")
+    try broken.write(to: database, options: .atomic)
     let next = History(file: file)
-    do { try next.load() } catch is DecodingError {}
+    do { try next.load() } catch {}
     try expect(next.readFailed && next.record("overwrite") == .unavailable, "Recording must stop")
     do { try next.clear() } catch is CocoaError {}
     next.flush()
-    let raw = try Data(contentsOf: file)
+    let raw = try Data(contentsOf: database)
     try expect(raw == broken, "Corrupt history overwritten")
     try next.recover(useBackup: true)
     try expect(!next.readFailed && next.clips.map(\.text) == ["keep"], "Restore must exclude deleted clips")
@@ -212,19 +215,22 @@ private func testProtectionAndDeletion() throws {
         .first { $0.lastPathComponent.contains(".damaged-") }
     let archived = try Data(contentsOf: unwrap(archive, "Archive missing"))
     try expect(archived == broken, "Archive must match original bytes")
-    try FileManager.default.removeItem(at: file)
+    try FileManager.default.removeItem(at: database)
     do { try next.load() } catch is CocoaError {}
     try expect(next.readFailed, "A missing primary must not overwrite an existing backup")
     try next.recover(useBackup: true)
     try expect(next.clips.first?.text == "keep", "Missing primary recovery failed")
     try next.clear()
-    try expect(!FileManager.default.fileExists(atPath: file.appendingPathExtension("backup").path), "Backup retained after clear")
-    try broken.write(to: file)
-    do { try next.load() } catch is DecodingError {}
-    do { try next.recover(useBackup: true) } catch is CocoaError {}
-    try expect(next.readFailed, "Missing backup should leave protection enabled")
-    try next.recover(useBackup: false)
-    try expect(!next.readFailed && next.clips.isEmpty, "Explicit reset failed")
+    let mirror = database.appendingPathExtension("backup")
+    try broken.write(to: mirror, options: .atomic)
+    do { try next.load() } catch {}
+    try expect(next.readFailed, "A damaged mirror must stop writes")
+    try next.rebuildMirror()
+    try expect(next.clips.isEmpty && next.isFavorite(clip), "Rebuilt mirror lost favorites")
+    try broken.write(to: database, options: .atomic)
+    do { try next.load() } catch {}
+    try next.recover(useBackup: true)
+    try expect(next.clips.isEmpty && next.isFavorite(clip), "Cleared history returned on restore")
 }
 
 @MainActor
@@ -270,6 +276,75 @@ private func testLongPreview() throws {
     }
 }
 
+@MainActor
+private func testMigrationAndRetention() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let suite = UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: dir)
+    }
+    let file = dir.appending(path: "history.json")
+    let favorites = dir.appending(path: "favorites.json")
+    let now = Date()
+    let old = now.addingTimeInterval(-10 * 86400)
+    let source = ClipSource(id: "example", name: "示例")
+    let legacy = [Clip(text: "a\0b", copiedAt: now, source: source),
+                  Clip(text: "é", copiedAt: now), Clip(text: "e\u{301}", copiedAt: now),
+                  Clip(text: "past", copiedAt: old)]
+    let saved = [legacy.last!, Clip(text: "only favorite", copiedAt: old, source: source)]
+    let original = try JSONEncoder().encode(legacy)
+    let bookmarks = try JSONEncoder().encode(saved)
+    try original.write(to: file)
+    try Data("bad".utf8).write(to: favorites)
+    let history = History(file: file, defaults: defaults)
+    do { try history.load() } catch is DecodingError {}
+    try expect(history.readFailed && !history.hasDatabase, "Broken favorites must block migration")
+    do { try history.recover(useBackup: false) } catch is DecodingError {}
+    let preserved = try Data(contentsOf: file)
+    try expect(preserved == original, "Broken favorites must not replace healthy history")
+    try bookmarks.write(to: favorites)
+    try Data("bad".utf8).write(to: file)
+    try original.write(to: file.appendingPathExtension("backup"))
+    do { try history.load() } catch is DecodingError {}
+    try expect(history.readFailed && !history.hasDatabase, "Broken history must block migration")
+    try history.recover(useBackup: true)
+    try expect(history.clips.map { Data($0.text.utf8) } == legacy.map { Data($0.text.utf8) }, "Byte-exact text and ordering")
+    try expect(history.clips.first?.source == source && history.clips.first?.copiedAt == now, "Metadata mismatch")
+    try expect(history.search("", in: .favorites).map(\.text) == saved.map(\.text), "Favorite ordering")
+    try history.prune(days: 7, capacityMB: 1, now: now)
+    try expect(history.clips.count == 3 && history.isFavorite(legacy.last!), "Expiration affected favorites")
+    let large = String(repeating: "中", count: 250_000)
+    history.record(large, at: now)
+    history.record(large, at: now)
+    try expect(history.recentBytes == 750008, "Bytes counted twice or wrong UTF8 length")
+    history.record(large + "!", at: now)
+    history.flush()
+    let next = History(file: file, defaults: defaults)
+    try next.load(now: now)
+    try expect(next.recentBytes == 750001 && next.clips.count == 1, "Capacity trim must persist")
+    try next.load(now: now.addingTimeInterval(7 * 86400))
+    try expect(next.clips.isEmpty && next.search("", in: .favorites).count == 2, "Restart cleanup must preserve favorites")
+    let oldHistory = try Data(contentsOf: file)
+    let oldFavorites = try Data(contentsOf: favorites)
+    try expect(oldHistory == original && oldFavorites == bookmarks, "Migration modified old files")
+    let writer = ClipStore(file: file)
+    let stale = ClipStore(file: file)
+    _ = try writer.load()
+    _ = try stale.load()
+    try writer.apply(removing: [], inserting: Clip(rowID: 900, text: "new", copiedAt: now))
+    var rejected = false
+    do { try stale.apply(removing: [], inserting: Clip(rowID: 901, text: "stale", copiedAt: now)) }
+    catch { rejected = true }
+    let current = try writer.load()
+    try expect(rejected && current.recent.map(\.text) == ["new"], "Stale writer changed data")
+    let found = History.filter([Clip(text: "订单 2026 Test", copiedAt: now, source: source)],
+                               tokens: ["2026", "test", "订单"], source: source.id)
+    try expect(found.count == 1, "Numeric prefilter, mixed case and source filtering")
+}
+
 @main
 struct PastePlusPlusTests {
     static func main() async {
@@ -280,6 +355,8 @@ struct PastePlusPlusTests {
             print("PASS: Shortcut parsing, validation, and persistence")
             try await MainActor.run { try testClipboardFilteringAndGeneratedTag() }
             print("PASS: Clipboard change tracking, concealed filtering, and self-generated tag")
+            try testMigrationAndRetention()
+            print("PASS: SQLite migration, recovery, byte accounting, retention and capacity")
             try testProtectionAndDeletion()
             try testRecordingPolicy()
             try testLongPreview()

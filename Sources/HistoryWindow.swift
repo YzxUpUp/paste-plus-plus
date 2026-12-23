@@ -100,8 +100,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     private static let previewCharacterLimit = 4_000
-    private static let searchDebounceThreshold = 200
-    private static let searchDebounceInterval: TimeInterval = 0.06
     private static let previewFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     private static let previewHighlightFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
 
@@ -143,6 +141,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     private var filterSource: ClipSource?
     private lazy var filterButton = NSButton(title: "", target: self, action: #selector(showSources))
     private var sourceIcons = [String: NSImage]()
+    private var displayingResults = false
+    private var previewTask: Task<Void, Never>?
+    private var pendingMatchOffset = 0
     private var matches = PreviewMatches("", tokens: [])
     private var matchIndex = 0
     private var expanded = false
@@ -177,7 +178,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     private var results: [Clip] = []
     private var activeSearchTokens: [String] = []
-    private var searchDebounceWork: DispatchWorkItem?
+    private var searchTask: Task<Void, Never>?
+    private var pendingKeys: [NSEvent] = []
+    private var searchVersion = 0
     private var pendingSearchFocus = false
     private var isShowingSettingsMenu = false
     private var liquidGlassEnabled = true
@@ -761,8 +764,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     func show() {
         filterSource = nil
-        searchDebounceWork?.cancel()
-        searchDebounceWork = nil
         search.stringValue = ""
         searchTopConstraint?.constant = computedHeaderInset()
         refresh(resetSelection: true)
@@ -798,8 +799,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     func hide() {
-        searchDebounceWork?.cancel()
-        searchDebounceWork = nil
+        cancelSearch()
+        previewTask?.cancel()
+        previewTask = nil
         pendingSearchFocus = false
         panel.orderOut(nil)
     }
@@ -810,6 +812,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        pendingKeys.removeAll()
         guard hideOnDeactivate,
               panel.isVisible,
               !isShowingSettingsMenu,
@@ -837,8 +840,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     @objc private func clearSearch() {
-        searchDebounceWork?.cancel()
-        searchDebounceWork = nil
         search.stringValue = ""
         refresh(resetSelection: true)
         focusSearchField()
@@ -878,20 +879,55 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     @objc private func selectSource(_ sender: NSMenuItem) {
         filterSource = sender.representedObject as? ClipSource
-        searchDebounceWork?.cancel()
-        searchDebounceWork = nil
         refresh(resetSelection: true)
         panel.makeFirstResponder(search)
     }
 
+    private func cancelSearch() {
+        searchVersion += 1
+        searchTask?.cancel()
+        searchTask = nil
+        pendingKeys.removeAll()
+    }
+
     func refresh(resetSelection: Bool = false) {
+        cancelSearch()
+        let tokens = History.searchTokens(for: search.stringValue)
+        let entries = history.search("", in: selectedTab)
+        let source = filterSource?.id
+        if tokens.isEmpty {
+            display(History.filter(entries, tokens: [], source: source), tokens: [], reset: resetSelection)
+            return
+        }
+        let version = searchVersion
+        favoriteButton.isEnabled = false
+        deleteButton.isEnabled = false
+        footer.stringValue = "正在搜索…"
+        let work = Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(for: .milliseconds(50))
+            return History.filter(entries, tokens: tokens, source: source)
+        }
+        searchTask = Task { [weak self] in
+            let found = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: { work.cancel() }
+            guard let self, !Task.isCancelled, self.searchVersion == version else { return }
+            self.searchTask = nil
+            self.display(found, tokens: tokens, reset: resetSelection)
+            let keys = self.pendingKeys
+            self.pendingKeys.removeAll()
+            for key in keys where self.searchVersion == version { _ = self.handleKey(key) }
+        }
+    }
+
+    private func display(_ found: [Clip], tokens: [String], reset resetSelection: Bool) {
         let previous = table.selectedRow
         let selected = results.indices.contains(previous) ? results[previous] : nil
-        activeSearchTokens = History.searchTokens(for: search.stringValue)
-        results = history.search(search.stringValue, in: selectedTab)
+        activeSearchTokens = tokens
+        results = found
         filterButton.title = filterSource?.name ?? ""
         filterButton.image = NSImage(systemSymbolName: filterSource == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill", accessibilityDescription: nil)
-        if let filterSource { results.removeAll { $0.source?.id != filterSource.id } }
+        displayingResults = true
         table.reloadData()
 
         let hasSearchText = !search.stringValue.isEmpty
@@ -921,7 +957,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             }
         } else {
             let retained = selected.flatMap { clip in
-                results.firstIndex { $0.copiedAt == clip.copiedAt && $0.text == clip.text }
+                results.firstIndex { $0.rowID == clip.rowID }
             }
             select(resetSelection ? 0 : retained ?? 0)
         }
@@ -939,41 +975,21 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             footer.textColor = .secondaryLabelColor
         }
 
+        displayingResults = false
         updateActionButtons()
         updatePreview()
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        searchDebounceWork?.cancel()
-        searchDebounceWork = nil
         let hasText = !search.stringValue.isEmpty
         clearSearchButton.isHidden = !hasText
         searchCountBadge.isHidden = hasText
 
-        let sourceCount = selectedTab == .recent ? history.clips.count : history.search("", in: .favorites).count
-        if !hasText || sourceCount < Self.searchDebounceThreshold {
-            refresh(resetSelection: true)
-            return
-        }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.searchDebounceWork = nil
-            self.refresh(resetSelection: true)
-        }
-        searchDebounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.searchDebounceInterval, execute: work)
-    }
-
-    private func flushPendingSearch() {
-        guard let pending = searchDebounceWork else { return }
-        pending.cancel()
-        searchDebounceWork = nil
         refresh(resetSelection: true)
     }
 
-    // MARK: - Table View
-
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !displayingResults else { return }
         updateActionButtons()
         updatePreview()
     }
@@ -1077,6 +1093,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     private func updatePreview(reset: Bool = true) {
         if reset {
+            previewTask?.cancel()
+            previewTask = nil
+            pendingMatchOffset = 0
             matchIndex = 0
             expanded = false
         }
@@ -1099,20 +1118,27 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
         let clip = results[row]
         if reset {
-            let charCount = clip.text.count
-            let lineCount = clip.text.reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
-            var metaParts = [Self.formatTimestamp(clip.copiedAt), "\(charCount) 字符"]
-            if lineCount > 1 {
-                metaParts.append("\(lineCount) 行")
+            let tokens = activeSearchTokens
+            if clip.text.utf8.count > 32_768 {
+                previewMeta.stringValue = "正在准备预览…"
+                previewMeta.toolTip = nil
+                previewHint.stringValue = ""
+                previewTextView.string = ""
+                let work = Task.detached(priority: .userInitiated) {
+                    Self.preparePreview(clip, tokens: tokens)
+                }
+                previewTask = Task { [weak self] in
+                    let prepared = await withTaskCancellationHandler {
+                        await work.value
+                    } onCancel: { work.cancel() }
+                    guard let self, !Task.isCancelled else { return }
+                    self.previewTask = nil
+                    self.applyPreview(clip, prepared)
+                    self.updatePreview(reset: false)
+                }
+                return
             }
-            if history.isFavorite(clip) {
-                metaParts.append("★ 已收藏")
-            }
-            if let source = clip.source { metaParts.insert(source.name, at: 0) }
-            previewMeta.toolTip = metaParts.joined(separator: " · ")
-            previewMeta.stringValue = metaParts.joined(separator: "  ·  ")
-
-            matches = PreviewMatches(clip.text, tokens: activeSearchTokens)
+            applyPreview(clip, Self.preparePreview(clip, tokens: tokens))
         }
         let count = matches.ranges.count
         previewHint.stringValue = count > 0 ? "\(matchIndex + 1)/\(count)  ⇧⌘G / ⌘G" : "⌫ 删除  ·  ↩ 粘贴"
@@ -1133,6 +1159,30 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         } else {
             previewTextView.scroll(.zero)
         }
+    }
+
+    private struct PreparedPreview: Sendable {
+        let characters: Int
+        let lines: Int
+        let matches: PreviewMatches
+    }
+
+    nonisolated private static func preparePreview(_ clip: Clip, tokens: [String]) -> PreparedPreview {
+        let lines = clip.text.reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
+        return PreparedPreview(characters: clip.text.count, lines: lines,
+                               matches: PreviewMatches(clip.text, tokens: tokens))
+    }
+
+    private func applyPreview(_ clip: Clip, _ result: PreparedPreview) {
+        var parts = [Self.formatTimestamp(clip.copiedAt), "\(result.characters) 字符"]
+        if result.lines > 1 { parts.append("\(result.lines) 行") }
+        if history.isFavorite(clip) { parts.append("★ 已收藏") }
+        if let source = clip.source { parts.insert(source.name, at: 0) }
+        previewMeta.toolTip = parts.joined(separator: " · ")
+        previewMeta.stringValue = parts.joined(separator: "  ·  ")
+        matches = result.matches
+        let count = matches.ranges.count
+        if count > 0 { matchIndex = (pendingMatchOffset % count + count) % count }
     }
 
     private static func formatTimestamp(_ date: Date, now: Date = Date()) -> String {
@@ -1173,8 +1223,20 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         guard (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
+        if searchTask != nil {
+            let navigation = modifiers.isEmpty && [125, 126, 36, 76].contains(event.keyCode)
+            let action = modifiers == .command && [1, 51, 117].contains(event.keyCode)
+            let find = event.keyCode == 5 && (modifiers == .command || modifiers == [.command, .shift])
+            if navigation || action || find {
+                pendingKeys.append(event)
+                return true
+            }
+        }
         if event.keyCode == 5 && (modifiers == .command || modifiers == [.command, .shift]) {
-            flushPendingSearch()
+            if previewTask != nil {
+                pendingMatchOffset += modifiers.contains(.shift) ? -1 : 1
+                return true
+            }
             let count = matches.ranges.count
             guard count > 0 else { return true }
             matchIndex = (matchIndex + (modifiers.contains(.shift) ? count - 1 : 1)) % count
@@ -1186,7 +1248,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             switch event.keyCode {
             case 1:
                 guard selectedTab == .recent else { return false }
-                flushPendingSearch()
                 saveFavorite()
                 return true
             case 18:
@@ -1196,7 +1257,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
                 selectTab(1)
                 return true
             case 51, 117:
-                flushPendingSearch()
                 confirmDeleteSelected(row: table.selectedRow)
                 return true
             default:
@@ -1213,17 +1273,14 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             guard search.stringValue.isEmpty || !isEditingSearch else { return false }
             selectTab(event.keyCode == 123 ? 0 : 1)
         case 125, 126:
-            flushPendingSearch()
             if !results.isEmpty {
                 let offset = event.keyCode == 125 ? 1 : -1
                 select(max(0, min(results.count - 1, table.selectedRow + offset)))
             }
         case 36, 76:
-            flushPendingSearch()
             choose(row: table.selectedRow)
         case 51, 117:
             guard search.stringValue.isEmpty || !isEditingSearch else { return false }
-            flushPendingSearch()
             confirmDeleteSelected(row: table.selectedRow)
         case 53:
             cancel()
@@ -1247,8 +1304,6 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     @objc private func switchTab() {
         filterSource = nil
-        searchDebounceWork?.cancel()
-        searchDebounceWork = nil
         let placeholder = selectedTab == .recent
             ? "搜索剪贴板历史（空格分隔多关键词）"
             : "搜索收藏（空格分隔多关键词）"
@@ -1263,7 +1318,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     private func updateActionButtons() {
         let row = table.selectedRow
-        let hasSelection = results.indices.contains(row)
+        let hasSelection = searchTask == nil && results.indices.contains(row)
         let alreadySaved = hasSelection && history.isFavorite(results[row])
 
         favoriteButton.isHidden = selectedTab == .favorites
@@ -1284,6 +1339,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     @objc private func saveFavorite() {
+        guard searchTask == nil else { return }
         let row = table.selectedRow
         guard selectedTab == .recent, results.indices.contains(row) else { return }
         do {
@@ -1297,12 +1353,11 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     @objc private func deleteSelected() {
-        flushPendingSearch()
         confirmDeleteSelected(row: table.selectedRow)
     }
 
     private func confirmDeleteSelected(row: Int) {
-        guard results.indices.contains(row) else { return }
+        guard searchTask == nil, results.indices.contains(row) else { return }
         let favorite = selectedTab == .favorites
         let clip = results[row]
         NSApp.activateForcingFocus()
@@ -1331,7 +1386,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             return
         }
         refresh()
-        if !results.isEmpty { select(min(row, results.count - 1)) }
+        if searchTask == nil && !results.isEmpty { select(min(row, results.count - 1)) }
         panel.makeFirstResponder(search)
     }
 
@@ -1340,7 +1395,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     private func choose(row: Int) {
-        if results.indices.contains(row) { onChoose?(results[row]) }
+        if searchTask == nil && results.indices.contains(row) { onChoose?(results[row]) }
     }
 
     @objc private func cancel() {

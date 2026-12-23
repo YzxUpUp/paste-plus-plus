@@ -1,6 +1,6 @@
 import Foundation
 
-struct PreviewMatches {
+struct PreviewMatches: Sendable {
     let ranges: [NSRange]
 
     init(_ text: String, tokens: [String]) {
@@ -8,7 +8,7 @@ struct PreviewMatches {
         var hits = [NSRange]()
         for token in Set(tokens) where !token.isEmpty {
             var start = 0
-            while start < string.length {
+            while start < string.length && !Task.isCancelled {
                 let range = string.range(of: token, options: .caseInsensitive,
                     range: NSRange(location: start, length: string.length - start))
                 guard range.length > 0 else { break }

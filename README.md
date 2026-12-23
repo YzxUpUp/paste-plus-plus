@@ -61,7 +61,13 @@ open 'Paste++.app'
 
 历史和收藏保存在本机的 `~/Library/Application Support/Paste++/`。应用会跳过剪贴板上明确标记为保密的内容。
 
-历史保存时会尝试同步一份本机备份 `history.json.backup`。读取失败时停止记录，从菜单栏选择「历史读取失败 · 恢复…」可恢复备份、另建空历史或打开目录检查。恢复或新建前会保留存在的原文件。手动恢复生成的 `history.json.damaged-*` 可能含有敏感内容，清空历史不会删除这些归档，确认不再需要后可自行移除。
+### 1.5 存储与迁移
+
+- 首次启动时自动从 `history.json` 和 `favorites.json` 导入历史与收藏，保留原顺序、复制时间和来源。导入完成后使用 `history.sqlite3`，每次只更新变化的条目，并在同一事务中更新 `history.sqlite3.backup`。搜索和长文本预览准备在后台执行。
+- 在「设置 → 存储与自动清理」中查看文本用量、选择保留时间（1、7、30、90 天或永久）和容量（10、50、100、250、500 MiB 或不限）。默认永久、不限容量，已有条数上限仍然有效。按复制时间计算过期，启动时和运行期间每分钟检查。超出容量时先淘汰旧历史。新规则会立即删除记录时，应用先显示数量并请求确认。
+- 容量只计历史文本的 UTF-8 字节数。收藏、数据库开销、镜像和旧文件不计入。删除历史、自动清理或清空历史均不影响收藏。
+- 读取失败会停止写入。菜单栏「历史读取失败 · 恢复…」可用备份恢复历史和收藏，或在主库正常时重建备份。替换前会归档原文件。迁移前若旧历史损坏，可从 `history.json.backup` 恢复。旧收藏损坏时需先修复收藏文件。
+- **旧 JSON 文件保留升级时的快照**，之后不会同步新版的新增或删除操作。降级只能看到旧快照，重新升级不会自动合并旧版新增的数据。旧 JSON 和 `*.damaged-*` 归档可能含有敏感内容，清空历史不会删除这些文件。确认无需回退后可自行移除旧快照。请保留 `history.sqlite3.migrated`，以免主库和备份同时丢失时误导入旧记录。
 
 ### 许可证
 
@@ -120,7 +126,13 @@ Use **Delete** (or **⌘⌫** while searching) to remove a history entry without
 
 The menu bar and settings offer 「暂停记录」 (pause for 5 minutes, 30 minutes, or until resumed) and 「应用黑名单」 (exclude apps). Pauses persist across restarts. Resuming skips the current clipboard. App attribution uses the foreground app when a change is detected. Background writes and rapid switching can be misattributed. Pause before copying sensitive data.
 
-History saves attempt to update a local mirror, `history.json.backup`. A read failure stops recording. Use the menu bar recovery item to restore the mirror, start fresh, or inspect the directory. Recovery preserves existing originals as `history.json.damaged-*`. Clear History leaves these archives intact. Remove them manually when no longer needed.
+### Storage and migration in 1.5
+
+On first launch, Paste++ imports `history.json` and `favorites.json` into `history.sqlite3` and preserves order, timestamps and sources. Each change updates the affected rows and the local mirror `history.sqlite3.backup` in one transaction. Search and long-preview preparation run in the background.
+
+Settings → 「存储与自动清理」 shows text usage. Optionally expire history after 1, 7, 30 or 90 days or cap it at 10, 50, 100, 250 or 500 MiB. Both policies default to off. The existing count limit still applies. Expiry runs on launch and every minute. Only history text counts toward the UTF-8 byte limit. Favorites, database overhead, mirrors and archives are excluded. Changes that immediately remove entries require confirmation.
+
+If loading fails, recording stops. The menu bar recovery item can restore both history and favorites from the mirror or rebuild a damaged mirror from a healthy database. Original JSON files are retained as a snapshot for rollback. Changes after migration do not sync back, and subsequent upgrades do not merge new entries made in an older version. Clear History leaves legacy snapshots and `*.damaged-*` archives intact. Remove sensitive archives manually when no longer needed. Keep the `history.sqlite3.migrated` marker to prevent stale imports if both databases are lost.
 
 History and favorites are stored locally in `~/Library/Application Support/Paste++/`. Paste++ skips clipboard items explicitly marked as confidential.
 

@@ -82,8 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         window.onCancel = { [weak self] in self?.returnToOriginalApp() }
         window.onDismiss = { [weak self] in self?.pasteTarget = nil }
         history.onSaveError = { [weak self] _ in
-            guard let self, !self.notice.isShown else { return }
-            self.showNotice("历史记录写入失败。当前记录暂存在内存中。")
+            guard let self else { return }
+            self.updateStatusIcon()
+            self.showNotice("存储失败，已停止写入。未保存的记录仅在内存中。")
         }
         do {
             try history.load()
@@ -91,12 +92,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
             showNotice("历史读取失败，已停止写入。请从菜单栏恢复。")
         }
         updateStatusIcon()
-        do {
-            try history.loadFavorites()
-        } catch {
-            showNotice("收藏读取失败。")
-        }
-
         hotKeyStatus = registerShortcut(shortcut)
         if hotKeyStatus != noErr {
             showNotice("无法注册 \(shortcut.displayName)。可以从菜单栏打开历史记录。")
@@ -118,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
 
     func menuWillOpen(_ menu: NSMenu) {
         refreshRecordingItems(menu)
+        refreshStorageMenu(menu)
         notice.performClose(nil)
         if let frontmostExternalApp {
             lastExternalApp = frontmostExternalApp
@@ -182,6 +178,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         menu.addItem(liquidGlass)
         addRecordingItems(to: menu)
         menu.addItem(menuItem("历史记录上限…", #selector(configureHistoryLimit)))
+        let storage = menuItem("存储与自动清理", nil)
+        storage.tag = 13
+        storage.submenu = NSMenu()
+        menu.addItem(storage)
         let access = menuItem("启用自动粘贴", #selector(toggleAutoPaste))
         access.tag = 2
         menu.addItem(access)
@@ -295,7 +295,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         previousSourceID = app?.bundleIdentifier
     }
 
+    private var nextCleanup = Date.distantPast
+
     private func pollClipboard() {
+        let now = Date()
+        if !history.readFailed && history.days > 0 && now >= nextCleanup {
+            nextCleanup = now.addingTimeInterval(60)
+            let count = history.clips.count
+            do {
+                try history.prune(days: history.days, capacityMB: history.capacityMB, now: now)
+                if history.clips.count != count {
+                    updateStatusIcon()
+                    if window.isVisible { window.refresh() }
+                }
+            } catch { showNotice("自动清理失败，请检查存储。") }
+        }
         let wasPaused = policy.pausedUntil != nil
         defer { if wasPaused && policy.pausedUntil == nil { updateStatusIcon() } }
         guard !history.readFailed else { clipboard.skipCurrentContents(); return }
