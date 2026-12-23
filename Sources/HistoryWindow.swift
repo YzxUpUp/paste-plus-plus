@@ -139,6 +139,14 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     private var horizontalLayoutConstraints: [NSLayoutConstraint] = []
 
     private let settingsButton = NSButton(frame: NSRect(x: 0, y: 0, width: 30, height: 30))
+    var onHistoryChange: (() -> Void)?
+    private var filterSource: ClipSource?
+    private lazy var filterButton = NSButton(title: "", target: self, action: #selector(showSources))
+    private var sourceIcons = [String: NSImage]()
+    private var matches = PreviewMatches("", tokens: [])
+    private var matchIndex = 0
+    private var expanded = false
+    private lazy var expandButton = NSButton(title: "全文", target: self, action: #selector(toggleExpanded))
     private let settingsMenu: NSMenu
     private let tabs = NSSegmentedControl(labels: ["历史", "收藏"], trackingMode: .selectOne,
                                           target: nil, action: nil)
@@ -294,8 +302,15 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         clearSearchButton.action = #selector(clearSearch)
         clearSearchButton.isHidden = true
 
+        filterButton.isBordered = false
+        filterButton.symbolConfiguration = .init(pointSize: 16, weight: .regular)
+        filterButton.imagePosition = .imageLeading
+        filterButton.font = .systemFont(ofSize: 11)
+        filterButton.cell?.lineBreakMode = .byTruncatingTail
+        filterButton.toolTip = "按来源应用筛选"
+        filterButton.setAccessibilityLabel("按来源应用筛选")
         if let capsuleContent = searchCapsule.contentView {
-            for view in [searchIcon, search, searchCountBadge, clearSearchButton] {
+            for view in [searchIcon, search, searchCountBadge, clearSearchButton, filterButton] {
                 view.translatesAutoresizingMaskIntoConstraints = false
                 capsuleContent.addSubview(view)
             }
@@ -309,10 +324,13 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
                 search.trailingAnchor.constraint(equalTo: searchCountBadge.leadingAnchor, constant: -8),
                 search.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
 
-                searchCountBadge.trailingAnchor.constraint(equalTo: capsuleContent.trailingAnchor, constant: -14),
+                filterButton.trailingAnchor.constraint(equalTo: capsuleContent.trailingAnchor, constant: -10),
+                filterButton.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
+                filterButton.widthAnchor.constraint(lessThanOrEqualToConstant: 112),
+                searchCountBadge.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -8),
                 searchCountBadge.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
 
-                clearSearchButton.trailingAnchor.constraint(equalTo: capsuleContent.trailingAnchor, constant: -12),
+                clearSearchButton.trailingAnchor.constraint(equalTo: filterButton.leadingAnchor, constant: -8),
                 clearSearchButton.centerYAnchor.constraint(equalTo: capsuleContent.centerYAnchor),
                 clearSearchButton.widthAnchor.constraint(equalToConstant: 20),
                 clearSearchButton.heightAnchor.constraint(equalToConstant: 20)
@@ -385,6 +403,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         previewHint.setContentHuggingPriority(.required, for: .horizontal)
         previewHint.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        expandButton.bezelStyle = .inline
+        expandButton.controlSize = .small
+        expandButton.isHidden = true
         previewDivider.boxType = .custom
         previewDivider.borderWidth = 0
 
@@ -408,7 +429,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         previewScroll.drawsBackground = false
 
         if let previewContent = previewBox.contentView {
-            for view in [previewMeta, previewHint, previewDivider, previewScroll] {
+            for view in [previewMeta, previewHint, expandButton, previewDivider, previewScroll] {
                 view.translatesAutoresizingMaskIntoConstraints = false
                 previewContent.addSubview(view)
             }
@@ -418,7 +439,10 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
                 previewMeta.trailingAnchor.constraint(equalTo: previewHint.leadingAnchor, constant: -10),
 
                 previewHint.centerYAnchor.constraint(equalTo: previewMeta.centerYAnchor),
-                previewHint.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor, constant: -12),
+                previewHint.trailingAnchor.constraint(equalTo: expandButton.leadingAnchor, constant: -4),
+                expandButton.centerYAnchor.constraint(equalTo: previewMeta.centerYAnchor),
+                expandButton.trailingAnchor.constraint(equalTo: previewContent.trailingAnchor, constant: -8),
+                expandButton.widthAnchor.constraint(equalToConstant: 42),
 
                 previewDivider.topAnchor.constraint(equalTo: previewMeta.bottomAnchor, constant: 7),
                 previewDivider.leadingAnchor.constraint(equalTo: previewContent.leadingAnchor, constant: 12),
@@ -446,14 +470,14 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         favoriteButton.isEnabled = false
 
         deleteButton.target = self
-        deleteButton.action = #selector(deleteFavorite)
+        deleteButton.action = #selector(deleteSelected)
         deleteButton.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
         deleteButton.imagePosition = .imageLeading
         deleteButton.font = .systemFont(ofSize: 12.5, weight: .medium)
         deleteButton.contentTintColor = .systemRed
-        deleteButton.toolTip = "删除选中收藏 (⌫ / ⌘⌫)"
-        deleteButton.setAccessibilityLabel("删除选中收藏")
+        deleteButton.toolTip = "删除选中项 (⌫ / ⌘⌫)"
+        deleteButton.setAccessibilityLabel("删除选中项")
         deleteButton.isHidden = true
     }
 
@@ -480,14 +504,14 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             footer.trailingAnchor.constraint(equalTo: favoriteButton.leadingAnchor, constant: -12),
             footer.centerYAnchor.constraint(equalTo: favoriteButton.centerYAnchor),
 
-            favoriteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
+            favoriteButton.trailingAnchor.constraint(equalTo: deleteButton.leadingAnchor, constant: -8),
             favoriteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
-            favoriteButton.widthAnchor.constraint(equalToConstant: 104),
+            favoriteButton.widthAnchor.constraint(equalToConstant: 84),
             favoriteButton.heightAnchor.constraint(equalToConstant: 28),
 
             deleteButton.trailingAnchor.constraint(equalTo: searchCapsule.trailingAnchor),
             deleteButton.bottomAnchor.constraint(equalTo: uiContainer.bottomAnchor, constant: -12),
-            deleteButton.widthAnchor.constraint(equalToConstant: 96),
+            deleteButton.widthAnchor.constraint(equalToConstant: 78),
             deleteButton.heightAnchor.constraint(equalToConstant: 28),
 
             emptyStack.centerXAnchor.constraint(equalTo: listBox.centerXAnchor),
@@ -736,6 +760,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     // MARK: - Presentation & Focus
 
     func show() {
+        filterSource = nil
         searchDebounceWork?.cancel()
         searchDebounceWork = nil
         search.stringValue = ""
@@ -834,25 +859,55 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     // MARK: - Refresh & Search
 
+    @objc private func showSources() {
+        let menu = NSMenu()
+        var sources = [String: ClipSource]()
+        for clip in history.search("", in: selectedTab) {
+            if let source = clip.source { sources[source.id] = source }
+        }
+        func add(_ source: ClipSource?) {
+            let item = menu.addItem(withTitle: source?.name ?? "全部来源", action: #selector(selectSource(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = source
+            item.state = source?.id == filterSource?.id ? .on : .off
+        }
+        add(nil)
+        for source in sources.values.sorted(by: { $0.name < $1.name }) { add(source) }
+        menu.popUp(positioning: nil, at: .zero, in: filterButton)
+    }
+
+    @objc private func selectSource(_ sender: NSMenuItem) {
+        filterSource = sender.representedObject as? ClipSource
+        searchDebounceWork?.cancel()
+        searchDebounceWork = nil
+        refresh(resetSelection: true)
+        panel.makeFirstResponder(search)
+    }
+
     func refresh(resetSelection: Bool = false) {
         let previous = table.selectedRow
         let selected = results.indices.contains(previous) ? results[previous] : nil
         activeSearchTokens = History.searchTokens(for: search.stringValue)
         results = history.search(search.stringValue, in: selectedTab)
+        filterButton.title = filterSource?.name ?? ""
+        filterButton.image = NSImage(systemSymbolName: filterSource == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill", accessibilityDescription: nil)
+        if let filterSource { results.removeAll { $0.source?.id != filterSource.id } }
         table.reloadData()
 
         let hasSearchText = !search.stringValue.isEmpty
         clearSearchButton.isHidden = !hasSearchText
         searchCountBadge.isHidden = hasSearchText
 
-        if selectedTab == .favorites {
+        if filterSource != nil {
+            searchCountBadge.stringValue = "\(results.count) 条"
+        } else if selectedTab == .favorites {
             searchCountBadge.stringValue = "\(results.count) 条收藏"
         } else {
             searchCountBadge.stringValue = "\(history.clips.count)/\(history.limit)"
         }
 
         if results.isEmpty {
-            if activeSearchTokens.isEmpty {
+            if activeSearchTokens.isEmpty && filterSource == nil {
                 emptyIcon.image = NSImage(
                     systemSymbolName: selectedTab == .recent ? "clipboard" : "star",
                     accessibilityDescription: nil
@@ -937,7 +992,15 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
         let clip = results[row]
         let isFav = selectedTab == .favorites || history.isFavorite(clip)
-        if isFav {
+        if let source = clip.source, sourceIcons[source.id] == nil,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: source.id) {
+            sourceIcons[source.id] = NSWorkspace.shared.icon(forFile: url.path)
+        }
+        cell.iconView.toolTip = clip.source?.name
+        if let id = clip.source?.id, let image = sourceIcons[id] {
+            cell.iconView.image = image
+            cell.iconView.contentTintColor = nil
+        } else if isFav {
             cell.iconView.image = NSImage(systemSymbolName: "star.fill", accessibilityDescription: "已收藏")
             cell.iconView.contentTintColor = .systemYellow
         } else {
@@ -953,7 +1016,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             tokens: activeSearchTokens
         )
         cell.titleLabel.attributedStringValue = attributed
-        cell.timeLabel.stringValue = Self.formatShortTimestamp(clip.copiedAt)
+        cell.timeLabel.stringValue = (isFav && clip.source != nil ? "★ " : "") + Self.formatShortTimestamp(clip.copiedAt)
         return cell
     }
 
@@ -1007,9 +1070,21 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
 
     // MARK: - Preview
 
-    private func updatePreview() {
+    @objc private func toggleExpanded() {
+        expanded.toggle()
+        updatePreview(reset: false)
+    }
+
+    private func updatePreview(reset: Bool = true) {
+        if reset {
+            matchIndex = 0
+            expanded = false
+        }
+        expandButton.isHidden = true
         let row = table.selectedRow
         guard results.indices.contains(row) else {
+            matches = PreviewMatches("", tokens: [])
+            previewMeta.toolTip = nil
             previewMeta.stringValue = "全文预览"
             previewHint.stringValue = ""
             previewTextView.textStorage?.setAttributedString(NSAttributedString(
@@ -1023,39 +1098,38 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         }
 
         let clip = results[row]
-        let charCount = clip.text.count
-        let lineCount = clip.text.reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
-        var metaParts = [Self.formatTimestamp(clip.copiedAt), "\(charCount) 字符"]
-        if lineCount > 1 {
-            metaParts.append("\(lineCount) 行")
-        }
-        if history.isFavorite(clip) {
-            metaParts.append("★ 已收藏")
-        }
-        previewMeta.stringValue = metaParts.joined(separator: "  ·  ")
+        if reset {
+            let charCount = clip.text.count
+            let lineCount = clip.text.reduce(1) { $0 + ($1.isNewline ? 1 : 0) }
+            var metaParts = [Self.formatTimestamp(clip.copiedAt), "\(charCount) 字符"]
+            if lineCount > 1 {
+                metaParts.append("\(lineCount) 行")
+            }
+            if history.isFavorite(clip) {
+                metaParts.append("★ 已收藏")
+            }
+            if let source = clip.source { metaParts.insert(source.name, at: 0) }
+            previewMeta.toolTip = metaParts.joined(separator: " · ")
+            previewMeta.stringValue = metaParts.joined(separator: "  ·  ")
 
-        if selectedTab == .favorites {
-            previewHint.stringValue = search.stringValue.isEmpty ? "⌫ 删除  ·  ↩ 粘贴" : "⌘⌫ 删除  ·  ↩ 粘贴"
-        } else {
-            previewHint.stringValue = history.isFavorite(clip) ? "↩ 粘贴" : "⌘S 收藏  ·  ↩ 粘贴"
+            matches = PreviewMatches(clip.text, tokens: activeSearchTokens)
         }
-
-        let previewString: String
-        if charCount > Self.previewCharacterLimit {
-            let omitted = charCount - Self.previewCharacterLimit
-            previewString = String(clip.text.prefix(Self.previewCharacterLimit)) + "\n…（已省略剩余 \(omitted) 字符）"
-        } else {
-            previewString = clip.text
-        }
-        let (attributed, firstMatch) = highlightedText(
+        let count = matches.ranges.count
+        previewHint.stringValue = count > 0 ? "\(matchIndex + 1)/\(count)  ⇧⌘G / ⌘G" : "⌫ 删除  ·  ↩ 粘贴"
+        expandButton.isHidden = clip.text.utf16.count <= Self.previewCharacterLimit
+        expandButton.title = expanded ? "收起" : "全文"
+        let (previewString, current) = matches.excerpt(clip.text, index: matchIndex,
+            limit: expanded ? Int.max : Self.previewCharacterLimit)
+        let (attributed, _) = highlightedText(
             previewString,
             font: Self.previewFont,
             highlightFont: Self.previewHighlightFont,
-            tokens: activeSearchTokens
+            tokens: expanded && count > 5000 ? [] : activeSearchTokens
         )
         previewTextView.textStorage?.setAttributedString(attributed)
-        if let firstMatch {
-            previewTextView.scrollRangeToVisible(firstMatch)
+        if let current {
+            previewTextView.textStorage?.addAttribute(.backgroundColor, value: NSColor.systemOrange.withAlphaComponent(0.6), range: current)
+            previewTextView.scrollRangeToVisible(current)
         } else {
             previewTextView.scroll(.zero)
         }
@@ -1099,6 +1173,15 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         guard (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
 
+        if event.keyCode == 5 && (modifiers == .command || modifiers == [.command, .shift]) {
+            flushPendingSearch()
+            let count = matches.ranges.count
+            guard count > 0 else { return true }
+            matchIndex = (matchIndex + (modifiers.contains(.shift) ? count - 1 : 1)) % count
+            updatePreview(reset: false)
+            return true
+        }
+
         if modifiers == .command {
             switch event.keyCode {
             case 1:
@@ -1113,9 +1196,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
                 selectTab(1)
                 return true
             case 51, 117:
-                guard selectedTab == .favorites else { return false }
                 flushPendingSearch()
-                confirmDeleteFavorite(row: table.selectedRow)
+                confirmDeleteSelected(row: table.selectedRow)
                 return true
             default:
                 return false
@@ -1140,10 +1222,9 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             flushPendingSearch()
             choose(row: table.selectedRow)
         case 51, 117:
-            guard selectedTab == .favorites,
-                  search.stringValue.isEmpty || !isEditingSearch else { return false }
+            guard search.stringValue.isEmpty || !isEditingSearch else { return false }
             flushPendingSearch()
-            confirmDeleteFavorite(row: table.selectedRow)
+            confirmDeleteSelected(row: table.selectedRow)
         case 53:
             cancel()
         default:
@@ -1165,6 +1246,7 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
     }
 
     @objc private func switchTab() {
+        filterSource = nil
         searchDebounceWork?.cancel()
         searchDebounceWork = nil
         let placeholder = selectedTab == .recent
@@ -1197,8 +1279,8 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             favoriteButton.tintProminence = favoriteButton.isEnabled ? .secondary : .none
         }
 
-        deleteButton.isHidden = selectedTab == .recent
-        deleteButton.isEnabled = selectedTab == .favorites && hasSelection
+        deleteButton.isHidden = false
+        deleteButton.isEnabled = hasSelection
     }
 
     @objc private func saveFavorite() {
@@ -1214,19 +1296,21 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
         }
     }
 
-    @objc private func deleteFavorite() {
-        confirmDeleteFavorite(row: table.selectedRow)
+    @objc private func deleteSelected() {
+        flushPendingSearch()
+        confirmDeleteSelected(row: table.selectedRow)
     }
 
-    private func confirmDeleteFavorite(row: Int) {
-        guard selectedTab == .favorites, results.indices.contains(row) else { return }
+    private func confirmDeleteSelected(row: Int) {
+        guard results.indices.contains(row) else { return }
+        let favorite = selectedTab == .favorites
         let clip = results[row]
         NSApp.activateForcingFocus()
         panel.makeKeyAndOrderFront(nil)
 
         let alert = NSAlert()
-        alert.messageText = "删除这条收藏？"
-        alert.informativeText = "将从收藏中删除「\(displayText(for: clip.text, limit: 60))」。历史记录不受影响。"
+        alert.messageText = favorite ? "删除这条收藏？" : "删除这条历史记录？"
+        alert.informativeText = "「\(displayText(for: clip.text, limit: 60))」\n" + (favorite ? "历史记录不受影响。" : "收藏不受影响。")
         let delete = alert.addButton(withTitle: "删除")
         delete.keyEquivalent = "\r"
         delete.hasDestructiveAction = true
@@ -1237,12 +1321,17 @@ final class HistoryWindow: NSObject, NSWindowDelegate, NSToolbarDelegate,
             return
         }
         do {
-            try history.removeFavorite(clip)
+            if favorite { try history.removeFavorite(clip) }
+            else {
+                try history.removeRecent(clip)
+                onHistoryChange?()
+            }
         } catch {
-            footer.stringValue = "删除收藏失败，请重试。"
+            footer.stringValue = "删除失败，请重试。"
             return
         }
         refresh()
+        if !results.isEmpty { select(min(row, results.count - 1)) }
         panel.makeFirstResponder(search)
     }
 

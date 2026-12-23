@@ -180,6 +180,96 @@ private func unwrap<T>(_ value: T?, _ message: String, line: Int = #line) throws
     return value
 }
 
+@MainActor
+private func testProtectionAndDeletion() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appending(path: "history.json")
+    let history = History(file: file)
+    try history.load()
+    let app = ClipSource(id: "demo", name: "Demo")
+    history.record("keep", source: app)
+    history.record("remove")
+    let clip = history.clips[0]
+    try history.addFavorite(clip)
+    try history.removeRecent(clip)
+    history.flush()
+    try history.load()
+    try expect(history.clips.count == 1 && history.clips[0].source == app, "Deletion or source persistence failed")
+    try expect(history.isFavorite(clip), "Deleting history must preserve favorites")
+    let broken = Data("broken".utf8)
+    try broken.write(to: file)
+    let next = History(file: file)
+    do { try next.load() } catch is DecodingError {}
+    try expect(next.readFailed && next.record("overwrite") == .unavailable, "Recording must stop")
+    do { try next.clear() } catch is CocoaError {}
+    next.flush()
+    let raw = try Data(contentsOf: file)
+    try expect(raw == broken, "Corrupt history overwritten")
+    try next.recover(useBackup: true)
+    try expect(!next.readFailed && next.clips.map(\.text) == ["keep"], "Restore must exclude deleted clips")
+    let archive = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        .first { $0.lastPathComponent.contains(".damaged-") }
+    let archived = try Data(contentsOf: unwrap(archive, "Archive missing"))
+    try expect(archived == broken, "Archive must match original bytes")
+    try FileManager.default.removeItem(at: file)
+    do { try next.load() } catch is CocoaError {}
+    try expect(next.readFailed, "A missing primary must not overwrite an existing backup")
+    try next.recover(useBackup: true)
+    try expect(next.clips.first?.text == "keep", "Missing primary recovery failed")
+    try next.clear()
+    try expect(!FileManager.default.fileExists(atPath: file.appendingPathExtension("backup").path), "Backup retained after clear")
+    try broken.write(to: file)
+    do { try next.load() } catch is DecodingError {}
+    do { try next.recover(useBackup: true) } catch is CocoaError {}
+    try expect(next.readFailed, "Missing backup should leave protection enabled")
+    try next.recover(useBackup: false)
+    try expect(!next.readFailed && next.clips.isEmpty, "Explicit reset failed")
+}
+
+@MainActor
+private func testRecordingPolicy() throws {
+    let suite = UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let clipboard = Clipboard(pasteboard: board)
+    let policy = RecordingPolicy(defaults: defaults)
+    func copy() {
+        board.clearContents()
+        board.setString("example", forType: .string)
+    }
+    policy.pause(until: .distantFuture, clipboard: clipboard)
+    copy()
+    try expect(RecordingPolicy(defaults: defaults).pausedUntil == .distantFuture, "Pause must survive restart")
+    policy.pause(until: nil, clipboard: clipboard)
+    try expect(policy.read(clipboard, source: "app") == nil, "Do not import previous contents on resume")
+    let now = Date()
+    policy.pause(until: now, clipboard: clipboard)
+    copy()
+    try expect(policy.read(clipboard, source: "app", now: now) == nil && policy.pausedUntil == nil, "Automatic resume leaked text")
+    policy.setExcluded("app", name: "Demo", clipboard: clipboard)
+    copy()
+    try expect(RecordingPolicy(defaults: defaults).blocks("app"), "Exclusion must survive restart")
+    try expect(policy.read(clipboard, source: "app") == nil && policy.read(clipboard, source: "other") == nil, "Excluded text leaked")
+    policy.setExcluded("app", name: nil, clipboard: clipboard)
+    copy()
+    try expect(policy.read(clipboard, source: "app") == "example", "Re-enabled app blocked")
+}
+
+private func testLongPreview() throws {
+    let text = String(repeating: "👨‍👩‍👧‍👦中", count: 2000) + "Foo" + String(repeating: "字", count: 5000) + "结果"
+    let matches = PreviewMatches(text, tokens: ["结果", "foo"])
+    try expect(matches.ranges.count == 2, "Expected two matches")
+    for (index, word) in ["Foo", "结果"].enumerated() {
+        let (excerpt, range) = matches.excerpt(text, index: index, limit: 4000)
+        let hit = try unwrap(range, "Missing local range")
+        try expect((excerpt as NSString).substring(with: hit) == word, "Wrong Unicode excerpt position")
+        try expect(matches.excerpt(text, index: index, limit: Int.max).0 == text, "Expanded text mismatch")
+    }
+}
+
 @main
 struct PastePlusPlusTests {
     static func main() async {
@@ -190,6 +280,10 @@ struct PastePlusPlusTests {
             print("PASS: Shortcut parsing, validation, and persistence")
             try await MainActor.run { try testClipboardFilteringAndGeneratedTag() }
             print("PASS: Clipboard change tracking, concealed filtering, and self-generated tag")
+            try testProtectionAndDeletion()
+            try testRecordingPolicy()
+            try testLongPreview()
+            print("PASS: Deletion, recovery, privacy controls and long Unicode preview")
             print("All Paste++ tests passed.")
         } catch {
             fputs("FAIL: \(error)\n", stderr)

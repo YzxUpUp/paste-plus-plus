@@ -44,14 +44,24 @@ open 'Paste++.app'
 ### 使用方法
 
 1. 复制文本后，按 **⌘⇧V** 打开查询窗口，也可以从菜单栏选择「打开历史记录」。
-2. 「历史」默认保留最近 100 次不重复的文本复制（重复复制同一内容会自动置顶，单条超过 1 MB 的超大文本会自动跳过以保持流畅）。历史页左下角显示当前条数和上限，满额时提示新记录会替换最旧的记录。输入关键词搜索（支持空格分隔多关键词 AND 匹配并在列表与预览区高亮命中词），按 **↑ / ↓** 选择并在下方预览多行全文及复制时间/字数，再按回车或双击粘贴。按 **Tab**、**⌘1 / ⌘2** 或在搜索框为空时按 **← / →** 切换标签，按 **Esc** 关闭窗口。
-3. 在「历史」中选中一条记录，点击「收藏选中项」或按 **⌘S** 即可收藏。切换到「收藏」标签即可搜索和粘贴收藏。收藏条数不限，清空历史或新记录覆盖旧历史时，收藏仍会保留。选中收藏后，点击右下角「删除」、搜索框为空时按 **⌫**，或在搜索时按 **⌘⌫** 可删除；删除前会再次确认，历史记录不受影响。
+2. 「历史」默认保留最近 100 次不重复的文本复制（重复复制同一内容会自动置顶，单条超过 1 MB 的超大文本会自动跳过以保持流畅）。历史页左下角显示当前条数和上限，满额时提示新记录会替换最旧的记录。输入关键词搜索（支持空格分隔多关键词 AND 匹配并在列表与预览区高亮命中词），按 **↑ / ↓** 选择并在预览区查看多行内容及复制时间/字数，再按回车或双击粘贴。按 **Tab**、**⌘1 / ⌘2** 或在搜索框为空时按 **← / →** 切换标签，按 **Esc** 关闭窗口。
+3. 在「历史」中选中一条记录，点击「收藏」或按 **⌘S** 即可收藏。切换到「收藏」标签即可搜索和粘贴收藏。收藏条数不限，清空历史或新记录覆盖旧历史时，收藏仍会保留。选中收藏后，点击右下角「删除」、搜索框为空时按 **⌫**，或在搜索时按 **⌘⌫** 可删除；删除前会再次确认，历史记录不受影响。
 
 点击查询窗口右上角的齿轮，或在菜单栏选择「设置…」，可以自定义快捷键、切换外观、切换视图布局（左右视图 / 上下视图）、开关「液态玻璃」、调整历史记录上限、开关「开机自动启动」与「点击外部自动收起」，或清空历史。外观默认跟随系统，视图布局默认左右双栏，「液态玻璃」默认开启（macOS 26/27 使用原生 Liquid Glass，macOS 14/15 自动回退为毛玻璃材质），历史记录上限可设置为 100 到 9999 条。若把上限调到当前条数以下，会先提示将从最旧的记录开始删除到新上限，二次确认后才生效。
 
 首次读取剪贴板时，macOS 可能会弹出权限提示。要让 Paste++ 自动粘贴到原应用，在齿轮菜单中选择「授权自动粘贴…」，并在「系统设置 → 隐私与安全性 → 辅助功能」允许 Paste++。应用会检测授权并恢复自动粘贴，必要时自动重新打开。可在同一个菜单点「关闭自动粘贴」，之后选中记录时自行按 **⌘V** 粘贴。临时签名的版本更新后如果需要重新授权，请移除旧的辅助功能条目并添加当前的 `Paste++.app`。
 
+### 记录管理与隐私
+
+- 在「历史」中点击「删除」或按 **⌫** 删除单条记录，搜索时用 **⌘⌫**。确认后只删除历史，保留收藏。
+- 菜单栏或齿轮菜单中选择「暂停记录」，可暂停 5 分钟、30 分钟或直到手动恢复。暂停状态跨重启保留，恢复时跳过剪贴板现有内容。暂停期间仍能搜索和粘贴旧记录。
+- 「应用黑名单」可添加当前应用、选择其他应用或移除已添加的应用。仅影响之后的复制。新记录显示来源图标，搜索框右侧可按应用筛选。旧记录没有来源信息。
+- 来源按检测到剪贴板变化时的前台应用推断，后台写入、快速切换应用时可能误判。处理敏感信息前建议暂停记录。
+- 长文本自动定位搜索结果，**⌘G** / **⇧⌘G** 循环跳转，点击「全文」展开。「粘贴」始终使用完整原文。
+
 历史和收藏保存在本机的 `~/Library/Application Support/Paste++/`。应用会跳过剪贴板上明确标记为保密的内容。
+
+历史保存时会尝试同步一份本机备份 `history.json.backup`。读取失败时停止记录，从菜单栏选择「历史读取失败 · 恢复…」可恢复备份、另建空历史或打开目录检查。恢复或新建前会保留存在的原文件。手动恢复生成的 `history.json.damaged-*` 可能含有敏感内容，清空历史不会删除这些归档，确认不再需要后可自行移除。
 
 ### 许可证
 
@@ -100,11 +110,17 @@ By default, `./build.sh` uses ad-hoc signing (`-`), whose binary hash changes on
 
 1. After copying text, press **⌘⇧V** to open the search window. You can also select **Open History** (「打开历史记录」) from the menu bar.
 2. The **History** tab (「历史」) keeps the last 100 unique text copies by default (re-copying an existing item moves it to the top, and single clips over 1 MB are skipped to stay responsive). The bottom left shows the current count and limit. When history is full, new entries replace the oldest ones. Enter space-separated search keywords (all terms are matched and highlighted in both the list and preview pane), use **↑ / ↓** to select an entry and inspect its multi-line preview, timestamp, and character count, then press **Return** or double-click to paste. Press **Tab**, **⌘1 / ⌘2**, or **← / →** (when the search box is empty) to switch tabs, and press **Esc** to close the window.
-3. To save an entry, select it in History and press **⌘S** or click **Save Selected Item** (「收藏选中项」). Switch to the **Favorites** tab (「收藏」) to search and paste saved entries. Favorites have no count limit and stay saved when you clear history or older entries roll off. Select a favorite and click **Delete** (「删除」) at the bottom-right, press **⌫** when the search box is empty, or press **⌘⌫** while searching to remove it; a confirmation is required and history is left untouched.
+3. To save an entry, select it in History and press **⌘S** or click **Save** (「收藏」). Switch to the **Favorites** tab (「收藏」) to search and paste saved entries. Favorites have no count limit and stay saved when you clear history or older entries roll off. Select a favorite and click **Delete** (「删除」) at the bottom-right, press **⌫** when the search box is empty, or press **⌘⌫** while searching to remove it; a confirmation is required and history is left untouched.
 
 Click the gear in the upper-right corner of the search window, or choose **Settings** (「设置…」) from the menu bar, to customize the shortcut, change the appearance, switch layout (**Side-by-Side** / **Stacked**, 「左右视图 / 上下视图」), toggle **Liquid Glass** (「液态玻璃」), set the history limit, toggle **Launch at Login** (「开机自动启动」) or **Auto-Hide on Click Outside** (「点击外部自动收起」), or clear history. Appearance follows the system by default, layout defaults to Side-by-Side, and Liquid Glass is enabled by default (using native Liquid Glass on macOS 26/27 with an `NSVisualEffectView` fallback on macOS 14/15). You can set the history limit to any whole number from 100 to 9,999. If you set the limit below the current entry count, Paste++ warns that the oldest entries will be removed down to the new limit and applies the change only after a second confirmation.
 
 macOS may ask for clipboard access the first time Paste++ reads it. To paste into the previous app automatically, choose **Authorize Auto-Paste** (「授权自动粘贴…」) from the gear menu and allow Paste++ under **System Settings → Privacy & Security → Accessibility**. Paste++ checks for the grant and reopens itself if macOS requires a fresh process. Choose **Disable Auto-Paste** (「关闭自动粘贴」) to paste manually with **⌘V** after selecting an entry. If an ad-hoc signed update needs a fresh grant, remove the old Accessibility entry and add the current `Paste++.app`.
+
+Use **Delete** (or **⌘⌫** while searching) to remove a history entry without removing its favorite. For long clips, use **⌘G** and **⇧⌘G** to navigate matches and 「全文」 to expand. Filter by app on the right of the search field.
+
+The menu bar and settings offer 「暂停记录」 (pause for 5 minutes, 30 minutes, or until resumed) and 「应用黑名单」 (exclude apps). Pauses persist across restarts. Resuming skips the current clipboard. App attribution uses the foreground app when a change is detected. Background writes and rapid switching can be misattributed. Pause before copying sensitive data.
+
+History saves attempt to update a local mirror, `history.json.backup`. A read failure stops recording. Use the menu bar recovery item to restore the mirror, start fresh, or inspect the directory. Recovery preserves existing originals as `history.json.damaged-*`. Clear History leaves these archives intact. Remove them manually when no longer needed.
 
 History and favorites are stored locally in `~/Library/Application Support/Paste++/`. Paste++ skips clipboard items explicitly marked as confidential.
 

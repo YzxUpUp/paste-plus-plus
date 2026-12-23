@@ -35,9 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         }
     }
 
-    private let history = History(file: URL.applicationSupportDirectory
+    let history = History(file: URL.applicationSupportDirectory
         .appending(path: "Paste++/history.json"))
-    private let clipboard = Clipboard()
+    let clipboard = Clipboard()
+    let policy = RecordingPolicy()
+    private var previousSourceID: String?
     private let hotKey = HotKey()
     private var shortcut = Shortcut.load()
     private var autoPasteEnabled = UserDefaults.standard.object(forKey: "autoPasteEnabled") as? Bool ?? true
@@ -52,10 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var displayedHistoryCount: Int?
     private lazy var settingsMenu = makeSettingsMenu()
-    private lazy var window = HistoryWindow(history: history, settingsMenu: settingsMenu)
+    lazy var window = HistoryWindow(history: history, settingsMenu: settingsMenu)
     private var limitAlert: NSAlert?
     private var limitInput: NSTextField?
-    private var lastExternalApp: NSRunningApplication?
+    var lastExternalApp: NSRunningApplication?
     private var pasteTarget: NSRunningApplication?
     private var timer: Timer?
     private var autoPasteAuthorizationTimer: Timer?
@@ -67,7 +69,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         NSApp.setActivationPolicy(.accessory)
         NSApp.appearance = appearance.appKitAppearance
         lastExternalApp = frontmostExternalApp
+        previousSourceID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(changedApp(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
         configureStatusItem()
+        window.onHistoryChange = { [weak self] in self?.updateStatusIcon() }
 
         window.hideOnDeactivate = hideOnDeactivate
         window.updateLayoutMode(layoutMode, animated: false)
@@ -82,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         do {
             try history.load()
         } catch {
-            showNotice("历史记录读取失败。")
+            showNotice("历史读取失败，已停止写入。请从菜单栏恢复。")
         }
         updateStatusIcon()
         do {
@@ -111,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        refreshRecordingItems(menu)
         notice.performClose(nil)
         if let frontmostExternalApp {
             lastExternalApp = frontmostExternalApp
@@ -148,16 +155,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         readAccess.tag = 3
         menu.addItem(readAccess)
         menu.addItem(.separator())
+        addRecordingItems(to: menu)
         menu.addItem(menuItem("设置…", #selector(openSettings)))
         menu.addItem(menuItem("退出 Paste++", #selector(quit)))
         status.menu = menu
     }
 
-    private func updateStatusIcon() {
-        let count = history.clips.count
+    func updateStatusIcon() {
+        let count = history.readFailed ? -2 : policy.pausedUntil != nil ? -1 : history.clips.count
         guard count != displayedHistoryCount, let button = status.button else { return }
-        button.image = HistoryStatusIcon.make(count: count)
-        let description = "Paste++，\(count) 条历史记录"
+        button.image = count < 0 ? NSImage(systemSymbolName: count == -2 ? "exclamationmark.triangle" : "pause.circle", accessibilityDescription: nil) : HistoryStatusIcon.make(count: count)
+        let description = count == -2 ? "历史读取失败" : count == -1 ? "已暂停记录" : "Paste++，\(count) 条历史记录"
         button.toolTip = description
         button.setAccessibilityLabel(description)
         displayedHistoryCount = count
@@ -172,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         let liquidGlass = menuItem("液态玻璃", #selector(toggleLiquidGlass))
         liquidGlass.tag = 7
         menu.addItem(liquidGlass)
+        addRecordingItems(to: menu)
         menu.addItem(menuItem("历史记录上限…", #selector(configureHistoryLimit)))
         let access = menuItem("启用自动粘贴", #selector(toggleAutoPaste))
         access.tag = 2
@@ -191,7 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         return menu
     }
 
-    private func menuItem(_ title: String, _ action: Selector?) -> NSMenuItem {
+    func menuItem(_ title: String, _ action: Selector?) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self
         return item
@@ -252,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         window.updateGlassAppearance(enabled: liquidGlassEnabled)
     }
 
-    private var frontmostExternalApp: NSRunningApplication? {
+    var frontmostExternalApp: NSRunningApplication? {
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
         return front
@@ -277,9 +286,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         DispatchQueue.main.async { [weak self] in self?.window.showSettings() }
     }
 
+    @objc private func changedApp(_ notification: Notification) {
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        // Discard any copy made just before switching out of a blocked app.
+        if policy.blocks(previousSourceID) || policy.blocks(app?.bundleIdentifier) {
+            clipboard.skipCurrentContents()
+        }
+        previousSourceID = app?.bundleIdentifier
+    }
+
     private func pollClipboard() {
-        guard let text = clipboard.readChange() else { return }
-        switch history.record(text) {
+        let wasPaused = policy.pausedUntil != nil
+        defer { if wasPaused && policy.pausedUntil == nil { updateStatusIcon() } }
+        guard !history.readFailed else { clipboard.skipCurrentContents(); return }
+        guard wasPaused || clipboard.hasChange else { return }
+        let app = NSWorkspace.shared.frontmostApplication
+        let id = app?.bundleIdentifier
+        guard !policy.blocks(previousSourceID) || previousSourceID == id else {
+            clipboard.skipCurrentContents()
+            previousSourceID = id
+            return
+        }
+        guard let text = policy.read(clipboard, source: id) else { return }
+        let source = id.map { ClipSource(id: $0, name: app?.localizedName ?? $0) }
+        switch history.record(text, source: source) {
+        case .unavailable: break
         case .recorded:
             updateStatusIcon()
             if window.isVisible { window.refresh() }
@@ -577,7 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSText
         up.postToPid(target.processIdentifier)
     }
 
-    private func showNotice(_ text: String) {
+    func showNotice(_ text: String) {
         guard let button = status.button, button.window != nil else { return }
         noticeTimeout?.cancel()
         notice.performClose(nil)

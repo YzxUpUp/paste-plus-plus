@@ -3,6 +3,12 @@ import Foundation
 struct Clip: Codable, Sendable {
     let text: String
     let copiedAt: Date
+    var source: ClipSource? = nil
+}
+
+struct ClipSource: Codable, Sendable, Equatable {
+    let id: String
+    let name: String
 }
 
 @MainActor
@@ -18,6 +24,7 @@ final class History {
 
     enum RecordOutcome: Equatable {
         case recorded
+        case unavailable
         case ignoredEmpty
         case ignoredTooLarge
     }
@@ -25,6 +32,9 @@ final class History {
     static let allowedLimits = 100...9_999
     static let maxClipUTF8Bytes = 1_048_576
     private static let limitKey = "historyLimit"
+    private(set) var readFailed = false
+    private var backup: URL { file.appendingPathExtension("backup") }
+    var directory: URL { file.deletingLastPathComponent() }
     private let file: URL
     private let favoritesFile: URL
     private let defaults: UserDefaults
@@ -50,7 +60,15 @@ final class History {
     var remainingCapacity: Int { limit - clips.count }
 
     func load() throws {
-        let loaded = try read(from: file)
+        readFailed = true
+        let loaded: [Clip]
+        do {
+            loaded = try JSONDecoder().decode([Clip].self, from: Data(contentsOf: file))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            guard !FileManager.default.fileExists(atPath: backup.path) else { throw error }
+            loaded = []
+        }
+        readFailed = false
         var seen = Set<Data>()
         var unique: [Clip] = []
         unique.reserveCapacity(min(loaded.count, limit))
@@ -67,7 +85,43 @@ final class History {
         clips = unique
         if removedDuplicates {
             scheduleHistorySave()
+        } else if !clips.isEmpty && !FileManager.default.fileExists(atPath: backup.path) {
+            let snapshot = clips
+            let target = backup
+            persistenceQueue.async { _ = try? Self.write(snapshot, to: target) }
         }
+    }
+
+    // Never replace unreadable data without an explicit recovery action.
+    func recover(useBackup: Bool) throws {
+        guard readFailed else { return }
+        let recovered = useBackup ? try JSONDecoder().decode([Clip].self, from: Data(contentsOf: backup)) : []
+        let archive = file.appendingPathExtension("damaged-\(UUID().uuidString)")
+        do {
+            let data = try Data(contentsOf: file)
+            try data.write(to: archive, options: .withoutOverwriting)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            guard useBackup else { throw error }
+        }
+        if useBackup {
+            try Self.write(recovered, to: file)
+        } else {
+            if FileManager.default.fileExists(atPath: backup.path) {
+                try FileManager.default.copyItem(at: backup, to: archive.appendingPathExtension("backup"))
+            }
+            try Self.writeHistory([], to: file, removing: true)
+        }
+        try load()
+    }
+
+    func removeRecent(_ clip: Clip) throws {
+        guard let index = clips.firstIndex(where: {
+            $0.copiedAt == clip.copiedAt && Self.sameText($0.text, clip.text)
+        }) else { return }
+        var updated = clips
+        updated.remove(at: index)
+        try persistHistorySynchronously(updated)
+        clips = updated
     }
 
     func setLimit(_ newLimit: Int) throws {
@@ -95,11 +149,12 @@ final class History {
     }
 
     @discardableResult
-    func record(_ text: String, at date: Date = Date()) -> RecordOutcome {
+    func record(_ text: String, at date: Date = Date(), source: ClipSource? = nil) -> RecordOutcome {
+        guard !readFailed else { return .unavailable }
         guard !text.isEmpty else { return .ignoredEmpty }
         guard text.utf8.count <= Self.maxClipUTF8Bytes else { return .ignoredTooLarge }
         clips.removeAll { Self.sameText($0.text, text) }
-        clips.insert(Clip(text: text, copiedAt: date), at: 0)
+        clips.insert(Clip(text: text, copiedAt: date, source: source), at: 0)
         if clips.count > limit {
             clips.removeLast(clips.count - limit)
         }
@@ -116,12 +171,12 @@ final class History {
         let hadPending = pendingHistorySave != nil
         pendingHistorySave?.cancel()
         pendingHistorySave = nil
-        if hadPending {
+        if hadPending && !readFailed {
             let snapshot = clips
             let targetFile = file
             historySaveGeneration += 1
             try? persistenceQueue.sync {
-                try Self.write(snapshot, to: targetFile)
+                try Self.writeHistory(snapshot, to: targetFile)
             }
         } else {
             persistenceQueue.sync {}
@@ -176,13 +231,14 @@ final class History {
 
     private func dispatchHistorySave() {
         pendingHistorySave = nil
+        guard !readFailed else { return }
         let snapshot = clips
         let targetFile = file
         historySaveGeneration += 1
         let generation = historySaveGeneration
         persistenceQueue.async { [weak self] in
             do {
-                try Self.write(snapshot, to: targetFile)
+                try Self.writeHistory(snapshot, to: targetFile)
             } catch {
                 Task { @MainActor [weak self] in
                     guard let self, self.historySaveGeneration == generation else { return }
@@ -193,12 +249,19 @@ final class History {
     }
 
     private func persistHistorySynchronously(_ snapshot: [Clip]) throws {
+        guard !readFailed else { throw CocoaError(.fileReadCorruptFile) }
+        let needsSave = pendingHistorySave != nil
         pendingHistorySave?.cancel()
         pendingHistorySave = nil
         historySaveGeneration += 1
         let targetFile = file
-        try persistenceQueue.sync {
-            try Self.write(snapshot, to: targetFile)
+        do {
+            try persistenceQueue.sync {
+                try Self.writeHistory(snapshot, to: targetFile, removing: true)
+            }
+        } catch {
+            if needsSave { scheduleHistorySave() }
+            throw error
         }
     }
 
@@ -206,12 +269,27 @@ final class History {
         lhs.utf8.count == rhs.utf8.count && lhs.utf8.elementsEqual(rhs.utf8)
     }
 
-    nonisolated private static func write(_ clips: [Clip], to file: URL) throws {
+    nonisolated private static func writeHistory(_ clips: [Clip], to file: URL, removing: Bool = false) throws {
+        let backup = file.appendingPathExtension("backup")
+        // A successful deletion must never leave the removed text in the mirror.
+        if removing {
+            if unlink(backup.path) != 0 && errno != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        let data = try write(clips, to: file)
+        if !clips.isEmpty { try? data.write(to: backup, options: .atomic) }
+    }
+
+    @discardableResult
+    nonisolated private static func write(_ clips: [Clip], to file: URL) throws -> Data {
         try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(),
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        try JSONEncoder().encode(clips).write(to: file, options: .atomic)
+        let data = try JSONEncoder().encode(clips)
+        try data.write(to: file, options: .atomic)
+        return data
     }
 }

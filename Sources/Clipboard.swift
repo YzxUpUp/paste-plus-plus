@@ -22,6 +22,7 @@ final class Clipboard {
     }
 
     var changeCount: Int { pasteboard.changeCount }
+    var hasChange: Bool { pasteboard.changeCount != lastChange }
 
     var readDenied: Bool {
         if #available(macOS 15.4, *) {
@@ -56,5 +57,48 @@ final class Clipboard {
         guard pasteboard.writeObjects([item]) else { return nil }
         lastChange = writeChange
         return writeChange
+    }
+}
+
+@MainActor
+final class RecordingPolicy {
+    private let defaults: UserDefaults
+    private(set) var pausedUntil: Date?
+    private(set) var excluded: [String: String]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        pausedUntil = defaults.object(forKey: "pausedUntil") as? Date
+        excluded = defaults.dictionary(forKey: "excludedApps") as? [String: String] ?? [:]
+    }
+
+    func pause(until date: Date?, clipboard: Clipboard) {
+        clipboard.skipCurrentContents()
+        pausedUntil = date
+        defaults.set(date, forKey: "pausedUntil")
+    }
+
+    func setExcluded(_ id: String, name: String?, clipboard: Clipboard) {
+        clipboard.skipCurrentContents()
+        excluded[id] = name
+        defaults.set(excluded, forKey: "excludedApps")
+    }
+
+    func blocks(_ id: String?) -> Bool {
+        guard let id else { return !excluded.isEmpty }
+        return excluded[id] != nil
+    }
+
+    func read(_ clipboard: Clipboard, source: String?, now: Date = Date()) -> String? {
+        if let until = pausedUntil {
+            if now >= until { pause(until: nil, clipboard: clipboard) }
+            else { clipboard.skipCurrentContents() }
+            return nil
+        }
+        guard !blocks(source) else {
+            clipboard.skipCurrentContents()
+            return nil
+        }
+        return clipboard.readChange()
     }
 }
